@@ -4,6 +4,23 @@ A monochrome terminal-desktop AI image generation and chat tool — text-to-imag
 
 ## Screenshots
 
+iOS:
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/ios-drawer.png" alt="Slide-out session drawer"></td>
+    <td width="50%" align="center"><img src="docs/screenshots/ios-chat.png" alt="Mobile chat with two-row controls"></td>
+  </tr>
+  <tr>
+    <td align="center">Session drawer</td>
+    <td align="center">Chat + composer</td>
+  </tr>
+</table>
+
+Swappable palettes — `matrix` on desktop:
+
+![Matrix theme](docs/screenshots/desktop-theme.png)
+
 Desktop (4K):
 
 <table>
@@ -25,23 +42,6 @@ Desktop (4K):
   <tr>
     <td align="center">Session context menu</td>
     <td align="center"><code>~/config</code> settings window</td>
-  </tr>
-</table>
-
-Swappable palettes — `matrix` on desktop:
-
-![Matrix theme](docs/screenshots/desktop-theme.png)
-
-iOS:
-
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="docs/screenshots/ios-drawer.png" alt="Slide-out session drawer"></td>
-    <td width="50%" align="center"><img src="docs/screenshots/ios-chat.png" alt="Mobile chat with two-row controls"></td>
-  </tr>
-  <tr>
-    <td align="center">Session drawer</td>
-    <td align="center">Chat + composer</td>
   </tr>
 </table>
 
