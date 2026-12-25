@@ -32,9 +32,6 @@ const zh = {
 
   // VersionTap
   modelUnlocked: '模型访问已解锁',
-  tapRecorded: '版本号确认已记录 {taps}/{total}',
-  unlockSyncFailed: '解锁状态同步失败',
-  versionInfo: '版本信息',
 
   // Sidebar
   newChat: '+ 新建聊天',
@@ -285,9 +282,6 @@ const en: Record<MsgKey, string> = {
   footerHotkeys: '[T]THEME [Y]SYNC [S]SETTINGS [D]DEBUG',
 
   modelUnlocked: 'Model access unlocked',
-  tapRecorded: 'Version tap recorded {taps}/{total}',
-  unlockSyncFailed: 'Failed to sync unlock state',
-  versionInfo: 'Version info',
 
   newChat: '+ New chat',
   untitledChat: 'New chat',
@@ -640,11 +634,11 @@ const SERVER_MESSAGES: Array<[RegExp, string | ((match: string, ...args: string[
 
   // --- model gate ---
   [/^模型今天在午睡，熟悉这里的人知道怎么把它叫醒。$/, 'The model is napping; regulars know how to wake it.'],
-  [/^访问口令暂时失踪了，看看标题栏，也许它留了暗号。$/, 'The passphrase went missing; check the title bar for a clue.'],
+  [/^服务当前处于休眠状态，请先完成访问确认。$/, 'The service is resting; complete verification first.'],
   [/^服务器说需要一点熟人确认，完成后再继续。$/, 'The server wants a familiar confirmation first.'],
-  [/^模型把门轻轻带上了，先完成标题栏的小确认。$/, 'The model closed the door; finish the small confirmation in the title bar.'],
+  [/^模型把门轻轻带上了，确认身份后再来。$/, 'The model closed the door; confirm yourself first.'],
   [/^今天的接入姿势不太传统，确认身份后再继续。$/, "Today's handshake is unconventional; confirm yourself to continue."],
-  [/^模型正在装酷，完成熟人小动作后它才愿意上班。$/, 'The model is playing cool; do the regular gesture to get it working.'],
+  [/^模型正在装酷，完成熟人确认后它才愿意上班。$/, 'The model is playing cool; complete the familiar confirmation first.'],
 
   // --- misc ---
   [/^（尚未请求）$/, '(no request yet)'],

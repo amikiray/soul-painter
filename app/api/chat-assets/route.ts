@@ -13,6 +13,12 @@ import {
 } from '@/lib/chat-asset-session';
 import { CHAT_ASSET_SESSION_COOKIE } from '@/lib/constants';
 import { readLimitedText } from '@/lib/limited-body';
+import {
+  getRandomModelGateMessage,
+  MODEL_GATE_UNLOCKED_COOKIE,
+  verifyModelGateUnlockToken,
+} from '@/lib/model-gate';
+import { isModelGateEnabled } from '@/lib/model-gate-env';
 import { checkRateLimit, clientIp } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
@@ -60,6 +66,20 @@ export async function POST(request: NextRequest) {
     const image = typeof body.image === 'string' ? body.image : '';
     const url = typeof body.url === 'string' ? body.url : '';
     const session = await getChatAssetSession(request);
+    // When the model gate is enabled, block unauthenticated anonymous disk
+    // writes / remote fetches while still allowing unlocked clients and
+    // authenticated cloud-sync (`usr_*`) sessions.
+    if (isModelGateEnabled() && !session.id.startsWith('usr_')) {
+      const modelGateUnlocked = await verifyModelGateUnlockToken(
+        request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value,
+      );
+      if (!modelGateUnlocked) {
+        return NextResponse.json(
+          { error: getRandomModelGateMessage(), code: 'model_gate_locked' },
+          { status: 418 },
+        );
+      }
+    }
     // When the presented cookie is absent or fails validation, a fresh
     // anonymous session was just minted — cap mints per IP so dropping the
     // cookie cannot rotate into unbounded fresh session dirs. Existing
