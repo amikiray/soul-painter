@@ -35,11 +35,11 @@ export default function Footer() {
       <span className="flex shrink-0 items-center gap-8 tabular-nums">
         <VersionTap />
         <a
-          href="https://github.com/aimkiray/soul-painter"
+          href="https://github.com/amikiray/soul-painter"
           target="_blank"
           rel="noreferrer"
           aria-label={t('githubRepo')}
-          title="github.com/aimkiray/soul-painter"
+          title="github.com/amikiray/soul-painter"
           className="hit-x-8 hit-y-4 cursor-pointer text-theme-dim hover:text-theme-fg"
         >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="1em" height="1em" fill="currentColor" className="size-14" aria-hidden="true">
