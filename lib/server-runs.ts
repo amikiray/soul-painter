@@ -29,7 +29,10 @@ export interface ServerRunCreatePayload {
   config: AppConfig;
   options: AppOptions;
   request: ChatTurnSnapshot;
-  historyMessages: ChatMessage[];
+  // buildChatMessages only reads these four fields — senders may pass full
+  // ChatMessages or the stripped shape (which avoids shipping in-memory
+  // image dataUrls inside the submit body).
+  historyMessages: Array<Pick<ChatMessage, 'role' | 'prompt' | 'text' | 'extra'>>;
   lang?: Lang;
 }
 
@@ -98,7 +101,9 @@ function stripImageHitDataUrl(image: ImageHit | undefined) {
   if (!image || typeof image !== 'object') return {};
   // Reference image data URLs can be several MB and are re-sent with every
   // poll/SSE payload; the client only needs the stored asset URL to restore.
-  return { url: image.url };
+  // Keep the full hit when no URL exists — {url: undefined} would serialize
+  // to {} and break regeneration for refs that never got an asset URL.
+  return image.url ? { url: image.url } : { ...image };
 }
 
 export function toPublicServerRun(run: ServerRunRecord): ServerRunPublicRecord {

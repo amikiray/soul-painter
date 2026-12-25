@@ -20,10 +20,6 @@ export function deleteRequestParam(target: RequestBody, key: string) {
   delete target[key];
 }
 
-export function getFormImageCount(form: FormData) {
-  return form.getAll('image[]').filter((value) => value instanceof Blob).length;
-}
-
 export function throwIfAborted(signal: AbortSignal) {
   if (signal.aborted) throw new Error(USER_ABORT_SENTINEL);
 }

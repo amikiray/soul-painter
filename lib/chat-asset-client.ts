@@ -7,7 +7,15 @@ const ASSET_RESOLVE_CACHE_MAX = 500;
 // Failed uploads stay cached briefly so a dead endpoint is not re-POSTed on
 // every 300ms persist pass; after the TTL the entry evicts and retries.
 const ASSET_RESOLVE_FAILURE_TTL_MS = 60_000;
+const ASSET_UPLOAD_TIMEOUT_MS = 30_000;
 const assetResolveCache = new Map<string, Promise<string | null>>();
+
+// Entries resolve to /api/chat-assets/<id> URLs under the CURRENT session
+// cookie — after a rotation (logout, clear-session, failed-auth reset) they
+// would 404 forever. Callers that rotate the session must reset the cache.
+export function resetChatAssetResolveCache() {
+  assetResolveCache.clear();
+}
 
 export function normalizeChatImageUrl(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -41,11 +49,16 @@ export function toStoredChatImageHit(value: ImageHit): ImageHit | null {
 
 async function postChatAsset(body: { image?: string; url?: string }, signal?: AbortSignal): Promise<string | null> {
   try {
+    // A stalled socket must not wedge the conversion window forever — the
+    // caller's cancel signal composes with a hard timeout.
+    const timeout = AbortSignal.timeout(ASSET_UPLOAD_TIMEOUT_MS);
     const response = await fetch('/api/chat-assets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal,
+      signal: signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, timeout])
+        : signal || timeout,
     });
     if (!response.ok) return null;
     const data = await response.json().catch(() => null) as { url?: string } | null;
@@ -70,17 +83,21 @@ function cacheResolve(key: string, resolve: () => Promise<string | null>): Promi
   const existing = assetResolveCache.get(key);
   if (existing) return existing;
 
-  const pending = resolve().finally(() => {
-    // Keep successful local URLs cached via their original key for this page lifetime,
-    // but let failed attempts be retried after transient network errors.
-  });
+  // Successful local URLs stay cached for the page lifetime; failed attempts
+  // evict after a TTL so transient network errors can be retried.
+  const pending = resolve();
   assetResolveCache.set(key, pending);
   if (assetResolveCache.size > ASSET_RESOLVE_CACHE_MAX) {
     const oldestKey = assetResolveCache.keys().next().value;
     if (oldestKey !== undefined) assetResolveCache.delete(oldestKey);
   }
   void pending.then((url) => {
-    if (!url) setTimeout(() => assetResolveCache.delete(key), ASSET_RESOLVE_FAILURE_TTL_MS);
+    if (!url) {
+      setTimeout(() => {
+        // A newer entry may have landed under this key — only evict our own.
+        if (assetResolveCache.get(key) === pending) assetResolveCache.delete(key);
+      }, ASSET_RESOLVE_FAILURE_TTL_MS);
+    }
   });
   return pending;
 }

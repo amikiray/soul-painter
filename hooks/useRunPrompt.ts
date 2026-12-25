@@ -596,6 +596,10 @@ export function useRunPrompt() {
   }, []);
 
   const submitServerRun = useCallback(async (payload: ServerRunCreatePayload, signal?: AbortSignal) => {
+    // Aborted before the fetch means provably undelivered — registering the
+    // pending ref here would leave a phantom that reconciles into a false
+    // '提交失败' error ~30s later.
+    if (signal?.aborted) throw new Error(USER_ABORT_SENTINEL);
     const pendingRef: PendingServerRunRef = {
       id: payload.id,
       accessToken: payload.accessToken,
@@ -639,7 +643,10 @@ export function useRunPrompt() {
       method: 'POST',
       headers,
       body,
-      keepalive: body.length < 60_000,
+      // keepalive bodies are capped at 64KiB of BYTES — body.length counts
+      // UTF-16 units, so a CJK-heavy payload under the char limit still
+      // throws TypeError on every attempt.
+      keepalive: new TextEncoder().encode(body).byteLength < 60_000,
       signal: submitSignal,
     });
     const data = await readRunResponse(response);
@@ -723,11 +730,19 @@ export function useRunPrompt() {
         ?? (config.mode === 'chat' ? 'chat' : selectedImagesForRun.length > 0 ? 'edits' : 'images');
       const resolvedSize = runOptions.requestSnapshot?.size
         ?? resolveRequestSize(config.size, selectedImagesForRun);
-      const referenceImages = runOptions.requestSnapshot?.referenceImages
-        ?? (requestedMode === 'edits'
-          ? (await Promise.all(selectedImagesForRun.map((image) => imageRefToReferenceImage(image, requestController.signal))))
-              .filter((reference): reference is ChatReferenceImage => reference !== null)
-          : []);
+      let convertedImages: ChatReferenceImage[] | undefined;
+      if (!runOptions.requestSnapshot && requestedMode === 'edits') {
+        const converted = await Promise.all(
+          selectedImagesForRun.map((image) => imageRefToReferenceImage(image, requestController.signal)),
+        );
+        convertedImages = converted.filter((reference): reference is ChatReferenceImage => reference !== null);
+        // Per-file failures are isolated — surface a partial drop instead of
+        // silently editing with fewer references than the user selected.
+        if (convertedImages.length < converted.length) {
+          setStatusForSession(sessionId, '部分参考图加载失败', 'warn');
+        }
+      }
+      const referenceImages = runOptions.requestSnapshot?.referenceImages ?? convertedImages ?? [];
       if (requestedMode === 'edits' && referenceImages.length === 0) {
         throw new Error('参考图加载失败，请重新上传后重试。');
       }
@@ -794,7 +809,10 @@ export function useRunPrompt() {
         config,
         options: { ...options, streaming: shouldStream },
         request: normalizedRequest,
-        historyMessages: sessionMessages,
+        // buildChatMessages only consumes these four fields — carrying the
+        // full messages would also ship in-memory {dataUrl} image hits,
+        // bloating the submit body toward the 32MB cap for nothing.
+        historyMessages: sessionMessages.map(({ prompt, text, role, extra }) => ({ prompt, text, role, extra })),
         lang: currentLang(),
       }, requestController.signal);
       if (cancelRequestedRef.current) {

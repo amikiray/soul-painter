@@ -117,7 +117,7 @@ export const CHAT_HISTORY_BUDGET = 32 * 1024;
 const utf8Length = (value: string) => new TextEncoder().encode(value).length;
 
 export function buildChatMessages(
-  history: ChatMessage[],
+  history: Array<Pick<ChatMessage, 'role' | 'prompt' | 'text' | 'extra'>>,
   prompt: string,
   systemPrompt: string,
   contextLimit: number,

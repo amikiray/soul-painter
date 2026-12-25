@@ -81,7 +81,14 @@ export async function maskCanvasToImageHit(maskCanvas: HTMLCanvasElement | null,
 export async function imageRefToReferenceImage(image: ImageRef, signal?: AbortSignal): Promise<ChatReferenceImage | null> {
   const storedImage = await imageRefToStoredHit(image, signal);
   if (!storedImage) return null;
-  const mask = await maskCanvasToImageHit(image.maskCanvas, signal);
+  // Same per-file isolation as imageRefToStoredHit — a non-abort mask
+  // failure (e.g. SecurityError on getImageData) must not kill the batch.
+  let mask: ImageHit | undefined;
+  try {
+    mask = await maskCanvasToImageHit(image.maskCanvas, signal);
+  } catch (error) {
+    if ((error as Error).message === USER_ABORT_SENTINEL || signal?.aborted) throw error;
+  }
   return mask ? { image: storedImage, mask } : { image: storedImage };
 }
 
@@ -92,7 +99,7 @@ export async function hitToFile(hit: ImageHit, index = 0): Promise<File | null> 
   if (!link) link = (await imageHitToStoredUrl(hit)) || '';
   if (!link) return null;
   try {
-    const blob = await (await fetch(link)).blob();
+    const blob = await (await fetch(link, { signal: AbortSignal.timeout(15_000) })).blob();
     if (!blob.type.startsWith('image/')) return null;
     const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
     return new File([blob], `ref-${Date.now()}-${index + 1}.${ext}`, { type: blob.type });

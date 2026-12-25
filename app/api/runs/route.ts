@@ -69,6 +69,9 @@ function isRunPayload(value: unknown): value is ServerRunCreatePayload {
     && typeof runRequest.n === 'number'
     && Number.isFinite(runRequest.n)
     && Array.isArray(runRequest.referenceImages)
+    // Upstream edit APIs cap at 16 images; unbounded arrays would also fan
+    // out into unlimited parallel remote fetches.
+    && runRequest.referenceImages.length <= 16
     // Element shapes matter: buildEditsForm dereferences reference.image and
     // would TypeError on [null] or {image: null}.
     && runRequest.referenceImages.every((reference) => (
@@ -91,6 +94,10 @@ function isRunPayload(value: unknown): value is ServerRunCreatePayload {
     && (runRequest.chatModel === undefined || typeof runRequest.chatModel === 'string')
     && (runRequest.chatEffort === undefined || typeof runRequest.chatEffort === 'string')
     && (runRequest.streaming === undefined || typeof runRequest.streaming === 'boolean')
+    // Param fields are appended verbatim into the multipart form — non-string
+    // values would reach upstream as 'undefined'/'[object Object]'.
+    && ['model', 'size', 'quality', 'format', 'background', 'moderation']
+      .every((field) => runRequest[field] === undefined || typeof runRequest[field] === 'string')
     // Bytes, not UTF-16 units: the cap bounds the upstream payload, and CJK
     // text is ~3 bytes per char on the wire.
     && Buffer.byteLength(payload.prompt, 'utf8') <= 512 * 1024

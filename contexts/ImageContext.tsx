@@ -44,6 +44,9 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
   const [compressingCount, setCompressingCount] = useState(0);
   const imagesRef = useRef<ImageRef[]>(images);
   const pendingAppendedRef = useRef(0);
+  // Bumped by clearAll so an in-flight addFiles batch landing afterwards is
+  // discarded instead of resurrecting cleared refs.
+  const addEpochRef = useRef(0);
   const safeSelectedIndices = useMemo(
     () => pruneSelectedIndices(selectedIndices, images.length),
     [selectedIndices, images.length],
@@ -67,21 +70,39 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
     try {
       // Per-file isolation: one corrupt/unreadable file must not silently
       // drop the whole batch.
+      const epoch = addEpochRef.current;
       const results = await Promise.allSettled(candidates.map(compressIfNeeded));
       const succeeded = results.flatMap((result, index) => {
         if (result.status === 'fulfilled') return [result.value];
         console.warn(`图片处理失败，已丢弃文件 ${candidates[index]?.name ?? index}`, result.reason);
         return [];
       });
-      const newImages: ImageRef[] = succeeded.map(({ file, originalSize, compressed, naturalWidth, naturalHeight }) => ({
-        file,
-        objectUrl: URL.createObjectURL(file),
-        naturalWidth,
-        naturalHeight,
-        maskCanvas: null,
-        compressed,
-        originalSize,
-      }));
+      const newImages: ImageRef[] = [];
+      try {
+        for (const { file, originalSize, compressed, naturalWidth, naturalHeight } of succeeded) {
+          newImages.push({
+            file,
+            objectUrl: URL.createObjectURL(file),
+            naturalWidth,
+            naturalHeight,
+            maskCanvas: null,
+            compressed,
+            originalSize,
+          });
+        }
+      } catch (error) {
+        // A mid-loop createObjectURL failure must not leak the URLs minted
+        // for earlier items — they were never committed to `images`.
+        for (const img of newImages) URL.revokeObjectURL(img.objectUrl);
+        throw error;
+      }
+
+      // clearAll during compression bumps the epoch — a stale batch must not
+      // resurrect cleared refs (and auto-select them).
+      if (addEpochRef.current !== epoch) {
+        for (const img of newImages) URL.revokeObjectURL(img.objectUrl);
+        return;
+      }
 
       const startIndex = imagesRef.current.length + pendingAppendedRef.current;
       pendingAppendedRef.current += newImages.length;
@@ -135,14 +156,19 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
 
   const openEditor = useCallback((i: number) => {
     if (i < 0 || i >= images.length) return;
+    // Undecodable refs (corrupt file, unsupported codec) carry
+    // naturalWidth=0 — painting a mask over them can never produce a
+    // coherent edit region.
+    if (!images[i]?.naturalWidth) return;
     setEditingIndex(i);
-  }, [images.length]);
+  }, [images]);
 
   const closeEditor = useCallback(() => {
     setEditingIndex(-1);
   }, []);
 
   const clearAll = useCallback(() => {
+    addEpochRef.current += 1;
     images.forEach((img) => { if (img.objectUrl) URL.revokeObjectURL(img.objectUrl); });
     setImages([]);
     setEditingIndex(-1);
@@ -155,6 +181,7 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
     if (!img) return;
     if (!img.naturalWidth) {
       console.warn('persistMask: 图片缺少 naturalWidth，已丢弃本次蒙版');
+      closeEditor();
       return;
     }
     const out = document.createElement('canvas');
@@ -169,7 +196,7 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
       updated[editingIndex] = { ...target, maskCanvas: hasStrokes ? out : null, maskHasStrokes: hasStrokes };
       return updated;
     });
-  }, [editingIndex]);
+  }, [editingIndex, closeEditor]);
 
   const hasImages = images.length > 0 || pendingCount > 0;
 

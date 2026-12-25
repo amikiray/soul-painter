@@ -1,6 +1,6 @@
 import type { ImageHit } from '@/types';
 import type { ChatMessage, ChatReferenceImage, ChatSession, ChatSyncTombstone, ChatTurnSnapshot } from '@/contexts/ChatContext';
-import { imageHitToStoredUrl, toStoredChatImageHit } from '@/lib/chat-asset-client';
+import { imageHitToStoredUrl, normalizeChatImageUrl, toStoredChatImageHit } from '@/lib/chat-asset-client';
 import {
   CHAT_MESSAGES_STORAGE_KEY,
   CHAT_SESSIONS_STORAGE_KEY,
@@ -263,6 +263,12 @@ export async function prepareImageHitForStorage(image: ImageHit | undefined): Pr
       memoryImage: { url },
       changed: !image.url || image.url !== url,
     };
+  }
+  // A remote ref whose mirror POST transiently failed still carries a valid
+  // URL — store it verbatim rather than dropping the reference entirely.
+  const remoteUrl = normalizeChatImageUrl(image.url);
+  if (remoteUrl) {
+    return { storedImage: { url: remoteUrl }, memoryImage: { url: remoteUrl }, changed: false };
   }
   if (image.dataUrl) return { memoryImage: { dataUrl: image.dataUrl }, changed: false };
   return { changed: false };

@@ -7,7 +7,7 @@ import type { ChatMessage, ChatSession } from '@/contexts/ChatContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { registerModalLayer } from '@/lib/modal-stack';
 import { DEFAULT_CHAT_TITLE, LEGACY_CHAT_TITLE } from '@/lib/storage/chat-normalize';
-import type { Lang, MsgKey } from '@/lib/i18n';
+import type { MsgKey } from '@/lib/i18n';
 import Modal from './Modal';
 
 interface ChatSidebarProps {
@@ -30,12 +30,21 @@ const MENU_HEIGHT = 112;
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_MOVE = 10;
 
-function formatSessionTime(timestamp: number, lang: Lang) {
+function formatSessionTime(timestamp: number) {
   if (!timestamp || !Number.isFinite(timestamp)) return '--:--';
-  return new Date(timestamp).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const date = new Date(timestamp);
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  // Same calendar day → 24-hour HH:MM; anything older → month-day (with the
+  // year when it differs).
+  if (!sameDay) {
+    const year = date.getFullYear() === now.getFullYear() ? '' : `${date.getFullYear()}-`;
+    return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 type TFunc = (key: MsgKey, vars?: Record<string, string | number>) => string;
@@ -87,7 +96,7 @@ export default function ChatSidebar({
     clearChatSession,
     deleteChatSession,
   } = useChat();
-  const { lang, t } = useI18n();
+  const { t } = useI18n();
 
   const [menuState, setMenuState] = useState<MenuState | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(
@@ -377,7 +386,7 @@ export default function ChatSidebar({
                         aria-hidden
                         className={`hidden tabular-nums @min-[180px]:block ${active ? 'opacity-80' : 'text-theme-dim'}`}
                       >
-                        {formatSessionTime(session.updatedAt, lang)}
+                        {formatSessionTime(session.updatedAt)}
                       </span>
                     </button>
                   </>

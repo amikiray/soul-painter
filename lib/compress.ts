@@ -12,6 +12,51 @@ function isPassthroughImage(file: File): boolean {
     || /\.(svg|gif|webp)$/i.test(file.name || '');
 }
 
+// Cheap EXIF probe: JPEGs under the size/edge threshold skip re-encoding, but
+// a rotated-tagged file would reach the upstream unrotated while the editor
+// shows oriented pixels — mask coordinates would land on the wrong region.
+// Force a canvas re-encode (which bakes orientation in) whenever the tag
+// says the image is not upright.
+async function jpegExifOrientation(file: File): Promise<number | null> {
+  if (file.type !== 'image/jpeg' && !/\.jpe?g$/i.test(file.name || '')) return null;
+  try {
+    const head = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer());
+    if (head.length < 4 || head[0] !== 0xff || head[1] !== 0xd8) return null;
+    let offset = 2;
+    while (offset + 4 <= head.length) {
+      if (head[offset] !== 0xff) return null;
+      const marker = head[offset + 1];
+      const size = (head[offset + 2] << 8) | head[offset + 3];
+      if (size < 2 || marker === 0xda || marker === 0xd9) return null;
+      if (marker === 0xe1) {
+        const seg = head.subarray(offset + 4, offset + 2 + size);
+        if (seg[0] !== 0x45 || seg[1] !== 0x78 || seg[2] !== 0x69 || seg[3] !== 0x66) return null; // 'Exif'
+        const tiff = seg.subarray(6);
+        if (tiff.length < 8) return null;
+        const le = tiff[0] === 0x49 && tiff[1] === 0x49;
+        if (!le && !(tiff[0] === 0x4d && tiff[1] === 0x4d)) return null;
+        const u16 = (i: number) => le ? tiff[i] | (tiff[i + 1] << 8) : (tiff[i] << 8) | tiff[i + 1];
+        const u32 = (i: number) => (le
+          ? tiff[i] | (tiff[i + 1] << 8) | (tiff[i + 2] << 16) | (tiff[i + 3] << 24)
+          : (tiff[i] << 24) | (tiff[i + 1] << 16) | (tiff[i + 2] << 8) | tiff[i + 3]) >>> 0;
+        const ifd = u32(4);
+        if (ifd + 2 > tiff.length) return null;
+        const count = u16(ifd);
+        for (let e = 0; e < count; e += 1) {
+          const entry = ifd + 2 + e * 12;
+          if (entry + 12 > tiff.length) break;
+          if (u16(entry) === 0x0112) return u16(entry + 8);
+        }
+        return null;
+      }
+      offset += 2 + size;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface CompressResult {
   file: File;
   originalSize: number;
@@ -81,7 +126,8 @@ export async function compressIfNeeded(file: File): Promise<CompressResult> {
     // canvas re-encode would just replace the image with a blank 1×1 JPEG.
     if (w === 0 || h === 0) return passthrough();
     if (isPassthroughImage(file)) return passthrough(w, h);
-    if (file.size <= COMPRESS_THRESHOLD && w <= MAX_EDGE && h <= MAX_EDGE) {
+    const needsOrientationFix = (await jpegExifOrientation(file) ?? 1) > 1;
+    if (!needsOrientationFix && file.size <= COMPRESS_THRESHOLD && w <= MAX_EDGE && h <= MAX_EDGE) {
       return passthrough(w, h);
     }
 
@@ -102,8 +148,9 @@ export async function compressIfNeeded(file: File): Promise<CompressResult> {
       canvas.toBlob(resolve, outType, quality);
     });
     if (!blob) return passthrough(w, h);
-    // A larger re-encode gains nothing — keep the original file.
-    if (blob.size >= file.size) return passthrough(w, h);
+    // A larger re-encode gains nothing — keep the original file, unless the
+    // encode was for orientation normalization (correctness beats size).
+    if (blob.size >= file.size && !needsOrientationFix) return passthrough(w, h);
 
     const ext = keepPng ? 'png' : 'jpg';
     const newName = (file.name || 'image').replace(/\.[^.]+$/, '') + '.compressed.' + ext;

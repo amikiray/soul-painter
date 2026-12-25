@@ -135,11 +135,16 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
     return { x: p.clientX - rect.left, y: p.clientY - rect.top };
   }, []);
 
+  // Eraser MUST draw fully opaque: under destination-out the destination
+  // alpha is multiplied by (1 - srcAlpha), so a 0.55-alpha eraser only
+  // removes 55% per stamp — an "erased" pixel keeps α>0 and still exports
+  // as an edit hole in maskCanvasToImageHit.
   const drawStroke = useCallback((x: number, y: number) => {
     const ctx = ctxRef.current;
     if (!ctx) return;
-    ctx.globalCompositeOperation = toolRef.current === 'eraser' ? 'destination-out' : 'source-over';
-    ctx.fillStyle = 'rgba(255, 85, 85, 0.55)';
+    const erasing = toolRef.current === 'eraser';
+    ctx.globalCompositeOperation = erasing ? 'destination-out' : 'source-over';
+    ctx.fillStyle = erasing ? 'rgba(0,0,0,1)' : 'rgba(255, 85, 85, 0.55)';
     ctx.beginPath();
     ctx.arc(x, y, brushSizeRef.current / 2, 0, Math.PI * 2);
     ctx.fill();
@@ -148,8 +153,9 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
   const drawLine = useCallback((x0: number, y0: number, x1: number, y1: number) => {
     const ctx = ctxRef.current;
     if (!ctx) return;
-    ctx.globalCompositeOperation = toolRef.current === 'eraser' ? 'destination-out' : 'source-over';
-    ctx.strokeStyle = 'rgba(255, 85, 85, 0.55)';
+    const erasing = toolRef.current === 'eraser';
+    ctx.globalCompositeOperation = erasing ? 'destination-out' : 'source-over';
+    ctx.strokeStyle = erasing ? 'rgba(0,0,0,1)' : 'rgba(255, 85, 85, 0.55)';
     ctx.lineWidth = brushSizeRef.current;
     ctx.beginPath();
     ctx.moveTo(x0, y0);
@@ -282,7 +288,7 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
               <img
                 ref={imgRef}
                 src={image.objectUrl}
-                alt="editing"
+                alt={t('editingImageAlt')}
                 className="block max-h-340 max-w-full select-none"
                 loading="lazy" decoding="async"
                 draggable={false}

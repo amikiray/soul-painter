@@ -9,6 +9,7 @@ vi.mock('@/lib/chat-assets', async (importOriginal) => {
 import { resolveChatAsset } from '@/lib/chat-assets';
 import {
   migrateRuntimeAssetSession,
+  referenceImagesToAssets,
   registerServerRunRuntimeSecrets,
   resultImagesToAssets,
 } from '@/lib/server-runner';
@@ -84,5 +85,66 @@ describe('resultImagesToAssets', () => {
 
     await resultImagesToAssets('run-migrate', [{ dataUrl: 'data:image/png;base64,DDDD' }]);
     expect(resolveChatAssetMock).toHaveBeenCalledWith(usr, { dataUrl: 'data:image/png;base64,DDDD' });
+  });
+});
+
+describe('referenceImagesToAssets', () => {
+  beforeEach(() => {
+    resolveChatAssetMock.mockReset();
+  });
+
+  it('converts dataUrl image and mask hits to asset urls, keeping remote urls', async () => {
+    registerServerRunRuntimeSecrets('run-refs', {
+      credentials: {},
+      assetSessionId: 'e'.repeat(32),
+      allowServerDefaults: false,
+    });
+    resolveChatAssetMock.mockResolvedValue({
+      id: 'beef.png',
+      url: '/api/chat-assets/beef.png',
+      mime: 'image/png',
+      size: 4,
+    });
+
+    const request = {
+      mode: 'edits' as const,
+      referenceImages: [
+        { image: { dataUrl: 'data:image/png;base64,IMG1' }, mask: { dataUrl: 'data:image/png;base64,MASK1' } },
+        { image: { url: 'https://example.com/remote.png' } },
+      ],
+    };
+
+    const out = await referenceImagesToAssets('run-refs', request as never);
+    expect(resolveChatAssetMock).toHaveBeenCalledTimes(2);
+    expect(out?.referenceImages).toEqual([
+      { image: { url: '/api/chat-assets/beef.png' }, mask: { url: '/api/chat-assets/beef.png' } },
+      { image: { url: 'https://example.com/remote.png' } },
+    ]);
+  });
+
+  it('keeps the dataUrl hit when the asset save fails so the ref stays usable', async () => {
+    registerServerRunRuntimeSecrets('run-refs-fail', {
+      credentials: {},
+      assetSessionId: 'f'.repeat(32),
+      allowServerDefaults: false,
+    });
+    resolveChatAssetMock.mockRejectedValue(new Error('store full'));
+
+    const request = {
+      mode: 'edits' as const,
+      referenceImages: [{ image: { dataUrl: 'data:image/png;base64,IMG2' } }],
+    };
+    const out = await referenceImagesToAssets('run-refs-fail', request as never);
+    expect(out?.referenceImages?.[0]?.image).toEqual({ dataUrl: 'data:image/png;base64,IMG2' });
+  });
+
+  it('returns the request untouched without a registered asset session', async () => {
+    const request = {
+      mode: 'edits' as const,
+      referenceImages: [{ image: { dataUrl: 'data:image/png;base64,IMG3' } }],
+    };
+    const out = await referenceImagesToAssets('run-refs-nosession', request as never);
+    expect(resolveChatAssetMock).not.toHaveBeenCalled();
+    expect(out).toBe(request);
   });
 });

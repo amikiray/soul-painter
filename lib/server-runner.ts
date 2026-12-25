@@ -167,6 +167,9 @@ function buildErrorHint(msg: string): string {
   if (/图片 URL|图片重定向|不支持的图片类型|未提供图片来源/.test(msg)) {
     return '\n远程参考图获取失败，请确认图片链接可公开访问，或改用本地上传';
   }
+  // Local reference/mask errors are self-descriptive — the generic
+  // "check your API key" hint would actively mislead here.
+  if (/参考图|蒙版|图片数据|上游响应过大/.test(msg)) return '';
   if (/no available channel for model/i.test(msg)) {
     return '\n当前 API 渠道没有这个模型的可用通道。请在设置中切换对应的 Base URL/API Key，或更换可用模型。';
   }
@@ -489,12 +492,20 @@ function applyImageParams(target: RequestBody, request: ChatTurnSnapshot) {
 function dataUrlToBlob(dataUrl: string): Blob {
   const match = dataUrl.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
   if (!match) throw new Error('图片数据格式无效');
-  const mime = match[1] || 'image/png';
+  const mime = (match[1] || 'image/png').toLowerCase();
+  // Crafted payloads could smuggle e.g. data:text/html blobs upstream —
+  // keep the same allowlist the asset store enforces.
+  if (!/^image\/(png|jpe?g|webp|gif)$/.test(mime)) throw new Error('不支持的图片类型');
   const data = (match[3] || '').replace(/\s+/g, '');
-  const binary = match[2]
-    ? Buffer.from(data, 'base64')
-    : Buffer.from(decodeURIComponent(data), 'utf8');
-  return new Blob([binary], { type: mime });
+  let binary: Buffer;
+  try {
+    binary = match[2]
+      ? Buffer.from(data, 'base64')
+      : Buffer.from(decodeURIComponent(data), 'utf8');
+  } catch {
+    throw new Error('图片数据格式无效');
+  }
+  return new Blob([new Uint8Array(binary)], { type: mime });
 }
 
 function blobExt(blob: Blob) {
@@ -529,9 +540,16 @@ async function imageHitToBlob(image: ImageHit, assetSessionId: string, signal: A
 
   if (!assetSessionId) throw new Error('参考图会话无效，请重新上传参考图');
   const assetId = localChatAssetId(source);
-  const { bytes, mime } = await readChatAsset(assetSessionId, assetId);
-  if (signal.aborted) throw new Error('任务已取消');
-  return new Blob([bytes], { type: mime });
+  try {
+    const { bytes, mime } = await readChatAsset(assetSessionId, assetId);
+    if (signal.aborted) throw new Error('任务已取消');
+    return new Blob([bytes], { type: mime });
+  } catch (error) {
+    // ENOENT (evicted asset) must surface as an actionable message, not a raw
+    // filesystem path in run.error.
+    if (error instanceof Error && error.message.startsWith('任务已取消')) throw error;
+    throw new Error('参考图加载失败，请重新上传后重试。');
+  }
 }
 
 async function buildEditsForm(
@@ -539,10 +557,11 @@ async function buildEditsForm(
   prompt: string,
   request: ChatTurnSnapshot,
   assetSessionId: string,
+  defaultModel: string,
   signal: AbortSignal,
 ) {
   const form = new FormData();
-  form.append('model', request.model);
+  form.append('model', request.model || defaultModel);
   form.append('prompt', prompt);
   if (request.size && request.size !== 'auto') form.append('size', request.size);
 
@@ -570,7 +589,12 @@ async function buildEditsForm(
     console.warn('[server-runner] multiple masks present — upstream only applies the mask to image[0]');
   }
   const maskBlob = await imageHitToBlob(ordered[0]?.mask || {}, assetSessionId, signal);
-  if (maskBlob) form.append('mask', maskBlob, `mask.${blobExt(maskBlob)}`);
+  if (maskBlob) {
+    // Upstream edit APIs require a PNG mask under 4MB, same dims as image[0].
+    if (maskBlob.type !== 'image/png') throw new Error('蒙版必须是 PNG 图片');
+    if (maskBlob.size > 4 * 1024 * 1024) throw new Error('蒙版图片过大（上限 4MB）');
+    form.append('mask', maskBlob, 'mask.png');
+  }
   applyImageParams(form, request);
   return form;
 }
@@ -737,11 +761,14 @@ async function runImageEdit(run: ServerRunRecord, signal: AbortSignal): Promise<
   const hits: ImageHit[] = [];
   let debugRaw = '';
 
+  // Build the multipart body once — remote refs would otherwise be refetched
+  // per output image AND per retry, and bytes could shift between iterations.
+  const form = await buildEditsForm(
+    run.request.referenceImages, run.prompt, run.request, assetSessionId, run.config.model, signal,
+  );
+
   for (let index = 0; index < requestedImageCount; index += 1) {
-    const result = await retryable(run.id, signal, async () => {
-      const form = await buildEditsForm(run.request.referenceImages, run.prompt, run.request, assetSessionId, signal);
-      return runSingleEdit(run, form, signal);
-    });
+    const result = await retryable(run.id, signal, () => runSingleEdit(run, form, signal));
     hits.push(result.hit);
     if (!debugRaw) debugRaw = result.debugRaw;
     if (index < requestedImageCount - 1) await sleep(200, signal);
@@ -827,8 +854,10 @@ function stripRequestDataUrls(request: ServerRunRecord['request']): ServerRunRec
     referenceImages: request.referenceImages.map((reference) => {
       if (!reference || typeof reference !== 'object') return reference;
       const next = { ...reference };
-      if (next.image?.dataUrl) next.image = { url: next.image.url };
-      if (next.mask?.dataUrl) next.mask = { url: next.mask.url };
+      // Keep the dataUrl when no asset URL exists (e.g. the asset save above
+      // failed): {url: undefined} serializes to {} and regeneration dies.
+      if (next.image?.dataUrl && next.image.url) next.image = { url: next.image.url };
+      if (next.mask?.dataUrl && next.mask.url) next.mask = { url: next.mask.url };
       return next;
     }),
   };
@@ -862,9 +891,41 @@ export async function resultImagesToAssets(runId: string, images: ImageHit[]): P
   }));
 }
 
+// Same treatment for submitted reference images (and their masks): a client
+// that failed to upload at submit time sends {dataUrl} refs, which would
+// otherwise be stripped to {} in the stored record and break regeneration.
+export async function referenceImagesToAssets(runId: string, request: ServerRunRecord['request']) {
+  const assetSessionId = runAssetSessionId(runId);
+  if (!assetSessionId || !request || !Array.isArray(request.referenceImages)) return request;
+  const toAsset = async (hit: ImageHit | undefined) => {
+    if (!hit?.dataUrl) return hit;
+    try {
+      const asset = await resolveChatAsset(assetSessionId, { dataUrl: hit.dataUrl });
+      return { url: asset.url };
+    } catch (error) {
+      console.warn(`Failed to persist reference image for server run ${runId} as a chat asset`, error);
+      return hit;
+    }
+  };
+  return {
+    ...request,
+    referenceImages: await Promise.all(request.referenceImages.map(async (reference): Promise<ChatReferenceImage> => ({
+      ...reference,
+      image: (await toAsset(reference?.image)) || reference.image,
+      ...(reference?.mask ? { mask: await toAsset(reference.mask) } : {}),
+    }))),
+  };
+}
+
 async function executeServerRun(id: string, controller: AbortController) {
   const run = await readServerRun(id);
   if (!run || run.status === 'completed' || run.status === 'failed' || run.status === 'canceled') return;
+
+  // Land reference bytes as assets up front so the stored record (and the
+  // public view derived from it) carries regenerable {url} refs, and the
+  // executor reads compact asset files instead of re-decoding data URLs.
+  const request = await referenceImagesToAssets(id, run.request);
+  const execRun = request === run.request ? run : { ...run, request };
 
   // Strip historyMessages and inline reference-image data at the running
   // transition too: a restart can never resume a run (runtime secrets are
@@ -876,17 +937,17 @@ async function executeServerRun(id: string, controller: AbortController) {
     startedAt: Date.now(),
     error: undefined,
     historyMessages: [],
-    request: stripRequestDataUrls(run.request),
+    request: stripRequestDataUrls(execRun.request),
   }, (current) => current.status === 'queued');
   // A cancel (or another terminal write) landed between the read and the write.
   if (!started) return;
 
   try {
-    const result = run.request.mode === 'chat'
-      ? await runChat(run, controller.signal)
-      : run.request.mode === 'edits'
-        ? await runImageEdit(run, controller.signal)
-        : await runImageGeneration(run, controller.signal);
+    const result = execRun.request.mode === 'chat'
+      ? await runChat(execRun, controller.signal)
+      : execRun.request.mode === 'edits'
+        ? await runImageEdit(execRun, controller.signal)
+        : await runImageGeneration(execRun, controller.signal);
 
     // Persist the terminal state first — title generation can take ~20s and
     // must not delay the completion record reaching SSE/poll clients. A
@@ -900,13 +961,13 @@ async function executeServerRun(id: string, controller: AbortController) {
       error: undefined,
       completedAt: Date.now(),
       historyMessages: [],
-      request: stripRequestDataUrls(run.request),
+      request: stripRequestDataUrls(execRun.request),
     }, (current) => current.status === 'queued' || current.status === 'running');
 
     if (completed) {
       try {
         const titleSource = result.text || (result.images.length > 0 ? `生成完成 ${result.images.length} 张图片` : '');
-        const generatedTitle = await generateRunTitle(run, titleSource, controller.signal);
+        const generatedTitle = await generateRunTitle(execRun, titleSource, controller.signal);
         if (generatedTitle && completed.result) {
           // Patch the title into the already-terminal record — the predicate
           // keeps a racing cancel/fail write authoritative over a late title.
@@ -928,7 +989,7 @@ async function executeServerRun(id: string, controller: AbortController) {
         error: finalMessage,
         completedAt: Date.now(),
         historyMessages: [],
-        request: stripRequestDataUrls(run.request),
+        request: stripRequestDataUrls(execRun.request),
         result: {
           prompt: finalMessage,
           images: [],

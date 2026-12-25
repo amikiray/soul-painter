@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { useChat } from '@/contexts/ChatContext';
 import { useI18n } from '@/contexts/I18nContext';
 import { translateServerMessage } from '@/lib/i18n';
+import { resetChatAssetResolveCache } from '@/lib/chat-asset-client';
 import { CHAT_SYNC_AUTH_STORAGE_KEY, CHAT_SYNC_SESSION_AUTH_STORAGE_KEY } from '@/lib/constants';
 import { useWindowDrag } from '@/hooks/useWindowDrag';
 import Modal from './Modal';
@@ -66,6 +67,9 @@ function loginStatusColor(message: string) {
 }
 
 function clearAssetSessionCookie() {
+  // Cached resolves point at the old session's asset directory — without a
+  // reset they 404 forever after the cookie rotates.
+  resetChatAssetResolveCache();
   void fetch('/api/chat-assets', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

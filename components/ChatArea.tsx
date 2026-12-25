@@ -60,8 +60,10 @@ export default function ChatArea({ onRegenerateMessage, onEditMessage, pendingMe
     [deleteMessage, activeSessionId],
   );
   const addingRefKeysRef = useRef(new Set<string>());
-  const handleUseAsReference = useCallback((hit: ImageHit, index: number) => {
-    const key = `${index}:${(hit.dataUrl || hit.url || '').slice(0, 80)}`;
+  const handleUseAsReference = useCallback((hit: ImageHit, index: number, messageId: string) => {
+    // Key by message id + slot: two different messages' image-0 must not
+    // collide (the first 80 chars of a dataUrl are just the PNG header).
+    const key = `${messageId}:${index}`;
     if (addingRefKeysRef.current.has(key)) return;
     addingRefKeysRef.current.add(key);
     void (async () => {

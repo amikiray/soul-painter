@@ -38,7 +38,7 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
   const { lang, t } = useI18n();
   // Drafts live in ChatContext so they survive tab switches / remounts.
   const { activeSessionId, promptDrafts, setPromptDraft } = useChat();
-  const { images, hasImages, selectedIndices, addFiles } = useImages();
+  const { images, hasImages, selectedIndices, addFiles, pendingCount } = useImages();
   const [customSize, setCustomSize] = useState(false);
   const [sizeInvalid, setSizeInvalid] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -71,9 +71,12 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
   // F1 → settings is handled by a page-level listener (app/page.tsx) so it
   // keeps working even when this component is unmounted.
   const busy = isLoading;
+  // Sending while reference compression is in flight would submit with zero
+  // refs and silently fall back to 'images' mode — block until they land.
+  const sendBlocked = busy || pendingCount > 0;
   const send = () => {
     const nextPrompt = prompt.trim();
-    if (!nextPrompt || busy || submitLockRef.current) return;
+    if (!nextPrompt || sendBlocked || submitLockRef.current) return;
     submitLockRef.current = true;
     const release = () => { submitLockRef.current = false; };
     try {
@@ -99,7 +102,7 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
       e.preventDefault();
       send();
     } else if (e.key === 'Enter' && !e.shiftKey && !e.repeat) {
-      if (busy || submitLockRef.current) return;
+      if (sendBlocked || submitLockRef.current) return;
       e.preventDefault();
       send();
     }

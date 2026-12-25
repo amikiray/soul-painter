@@ -31,7 +31,7 @@ interface ChatBubbleProps {
   onDelete?: (messageId: string) => void;
   onEdit?: (messageId: string, prompt: string) => void;
   onRegenerate?: (messageId: string) => void;
-  onUseAsReference?: (hit: ImageHit, index: number) => void;
+  onUseAsReference?: (hit: ImageHit, index: number, messageId: string) => void;
 }
 
 function getExt(link: string, isData: boolean) {
@@ -399,7 +399,7 @@ const ChatBubble = React.memo(function ChatBubble({
                             </button>
                             {onUseAsReference && (
                               <button
-                                onClick={() => onUseAsReference(hit, i)}
+                                onClick={() => onUseAsReference(hit, i, message.id)}
                                 className="cursor-pointer px-12 py-4 font-mono text-body-10 uppercase ring-1 ring-theme-fg/30 hover:bg-theme-fg/10"
                               >
                                 {t('useAsRef')}

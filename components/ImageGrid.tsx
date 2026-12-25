@@ -39,6 +39,31 @@ const Placeholder = ({ className, label }: { className?: string; label: string }
 );
 
 const COMPRESSED_BADGE_MS = 3000;
+// Mask overlays are thumbnails — cap the backing store or a 3840×2160 mask
+// canvas costs ~33MB apiece inside a 64px thumb.
+const MASK_THUMB_MAX_DIM = 256;
+
+function maskThumbRef(img: ImageRef) {
+  return (el: HTMLCanvasElement | null) => {
+    if (!el || !img.maskCanvas) return;
+    const scale = Math.min(1, MASK_THUMB_MAX_DIM / Math.max(img.maskCanvas.width, img.maskCanvas.height));
+    el.width = Math.max(1, Math.round(img.maskCanvas.width * scale));
+    el.height = Math.max(1, Math.round(img.maskCanvas.height * scale));
+    el.getContext('2d')!.drawImage(img.maskCanvas, 0, 0, el.width, el.height);
+  };
+}
+
+// Thumbnails carry a nested Edit button, so the row itself cannot be a real
+// <button> (invalid nested interactive). role=button + keydown keeps the
+// keyboard contract.
+function thumbKeyDown(onToggle: () => void) {
+  return (event: React.KeyboardEvent) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onToggle();
+    }
+  };
+}
 
 function ThumbnailEditButton({
   index,
@@ -162,10 +187,12 @@ export default function ImageGrid({ layout }: ImageGridProps) {
               const hasMask = imageHasMaskStrokes(img);
               const showCompressedBadge = compressedBadgeUrls.has(img.objectUrl);
               return (
-                <button
+                <div
                   key={img.objectUrl || `image-${i}`}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => toggleSelect(i)}
+                  onKeyDown={thumbKeyDown(() => toggleSelect(i))}
                   aria-pressed={isSelected}
                   aria-label={t('refImageN', { n: i + 1 })}
                   className={`relative aspect-square w-full cursor-pointer overflow-hidden bg-theme-bg ring-1 ${isSelected ? 'ring-theme-fg' : 'ring-theme-fg/30'}`}
@@ -177,16 +204,16 @@ export default function ImageGrid({ layout }: ImageGridProps) {
                   />
                   {hasMask && (
                     <canvas
-                      ref={(el) => { if (!el || !img.maskCanvas) return; el.width = img.maskCanvas.width; el.height = img.maskCanvas.height; el.getContext('2d')!.drawImage(img.maskCanvas, 0, 0, img.maskCanvas.width, img.maskCanvas.height); }}
+                      ref={maskThumbRef(img)}
                       className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
                     />
                   )}
                   <span className="absolute left-2 top-2 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-fg ring-1 ring-theme-fg/30">#{i + 1}</span>
                   {isSelected && <span className="absolute right-2 top-2 size-10 bg-theme-fg"></span>}
                   {showCompressedBadge && <span className="absolute right-2 top-16 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-dim ring-1 ring-theme-fg/30">{t('compressedBadge')}</span>}
-                  {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>mask</span>}
-                  {isSelected && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
-                </button>
+                  {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>{t('maskBadge')}</span>}
+                  {isSelected && img.naturalWidth > 0 && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
+                </div>
               );
             })}
             {pendingCount > 0 && Array.from({ length: pendingCount }).map((_, i) => (
@@ -223,11 +250,14 @@ export default function ImageGrid({ layout }: ImageGridProps) {
           {images.map((img, i) => {
             const isSelected = selectedIndices.has(i);
             const showCompressedBadge = compressedBadgeUrls.has(img.objectUrl);
+            const hasMask = imageHasMaskStrokes(img);
             return (
-              <button
+              <div
                 key={img.objectUrl || `image-${i}`}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => toggleSelect(i)}
+                onKeyDown={thumbKeyDown(() => toggleSelect(i))}
                 aria-pressed={isSelected}
                 aria-label={t('refImageN', { n: i + 1 })}
                 className="relative shrink-0"
@@ -238,17 +268,18 @@ export default function ImageGrid({ layout }: ImageGridProps) {
                   className={`size-64 cursor-pointer object-cover ring-1 ${isSelected ? 'ring-theme-fg' : 'ring-theme-fg/30'}`}
                   loading="lazy" decoding="async"
                 />
-                {img.maskCanvas && imageHasMaskStrokes(img) && (
+                {hasMask && (
                   <canvas
-                    ref={(el) => { if (!el || !img.maskCanvas) return; el.width = img.maskCanvas.width; el.height = img.maskCanvas.height; el.getContext('2d')!.drawImage(img.maskCanvas, 0, 0, img.maskCanvas.width, img.maskCanvas.height); }}
+                    ref={maskThumbRef(img)}
                     className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
                   />
                 )}
                 <span className="absolute left-2 top-2 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-fg ring-1 ring-theme-fg/30">#{i + 1}</span>
                 {isSelected && <span className="absolute right-2 top-2 size-10 bg-theme-fg"></span>}
                 {showCompressedBadge && <span className="absolute right-2 top-16 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-dim ring-1 ring-theme-fg/30">{t('compressedBadge')}</span>}
-                {isSelected && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
-              </button>
+                {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>{t('maskBadge')}</span>}
+                {isSelected && img.naturalWidth > 0 && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
+              </div>
             );
           })}
           {pendingCount > 0 && Array.from({ length: pendingCount }).map((_, i) => (
