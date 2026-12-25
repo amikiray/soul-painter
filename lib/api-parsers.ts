@@ -132,15 +132,15 @@ export function buildChatMessages(
     if (msg.extra === 'error') continue;
     if (msg.role === 'user') {
       if (msg.prompt) rounds.push([{ role: 'user', content: msg.prompt }]);
-    } else if (msg.text) {
+    } else if (msg.role === 'bot' && msg.text) {
       const currentRound = rounds[rounds.length - 1];
       if (currentRound) currentRound.push({ role: 'assistant', content: msg.text });
     }
   }
-  // Non-finite input (malformed caller) must not slip past slice(): NaN
-  // turns slice(-NaN) into slice(0), silently keeping ALL history.
+  // Floor non-integer inputs as well as clamping non-finite inputs:
+  // slice(-0.5) === slice(0) would silently keep ALL history.
   const clampedContextLimit = Number.isFinite(contextLimit)
-    ? Math.max(0, Math.min(5, contextLimit))
+    ? Math.floor(Math.max(0, Math.min(5, contextLimit)))
     : 0;
   const keptTurns = clampedContextLimit === 0
     ? []

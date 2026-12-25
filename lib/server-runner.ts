@@ -29,6 +29,7 @@ import { toClaudeMessagesBody } from '@/lib/claude-messages';
 import { processChatStream } from '@/lib/stream-utils';
 import { buildUpstreamUrl, normalizeUpstreamBaseUrl } from '@/lib/upstream-url';
 import { isSameUpstreamBaseUrl, resolveUpstreamBaseUrl } from '@/lib/upstream-security';
+import { resolveServerDefaultCredentials } from '@/lib/env';
 
 type UpstreamAuthMode = 'bearer' | 'anthropic';
 
@@ -43,6 +44,10 @@ const globalForServerRuns = globalThis as unknown as {
   serverRunPromises?: Map<string, Promise<void>>;
   serverRunControllers?: Map<string, AbortController>;
   serverRunRuntimeSecrets?: Map<string, ServerRunRuntimeSecrets>;
+  serverRunConcurrency?: {
+    runningExecutions: number;
+    executionWaiters: Set<() => void>;
+  };
 };
 
 interface ServerRunRuntimeSecrets {
@@ -103,47 +108,103 @@ function validateBaseUrl(value: string) {
   return baseUrl;
 }
 
+function resolveSuppliedUserApiKey(
+  config: AppConfig,
+  kind: 'image' | 'chat' | 'claude',
+): { suppliedApiKey: string; effectiveBaseUrl: string; customBaseUrl: string; defaultUrl: string; defaultApiKey: string } {
+  const imageDefaults = resolveServerDefaultCredentials('image');
+  const rawImageBaseUrl = config.baseUrl.trim();
+  const imageKey = config.apiKey.trim();
+  if (kind === 'image') {
+    return {
+      suppliedApiKey: imageKey,
+      effectiveBaseUrl: rawImageBaseUrl || imageDefaults.url,
+      customBaseUrl: rawImageBaseUrl,
+      defaultUrl: imageDefaults.url,
+      defaultApiKey: imageDefaults.apiKey,
+    };
+  }
+
+  const chatDefaults = resolveServerDefaultCredentials('chat');
+  const rawChatBaseUrl = config.chatBaseUrl.trim();
+  const chatKey = config.chatApiKey.trim();
+  const effectiveImageUrl = rawImageBaseUrl || imageDefaults.url;
+  const effectiveChatUrl = rawChatBaseUrl || chatDefaults.url;
+  const chatCanInheritImageKey = !rawImageBaseUrl
+    ? (!effectiveImageUrl || isSameUpstreamBaseUrl(effectiveChatUrl, effectiveImageUrl))
+    : isSameUpstreamBaseUrl(effectiveChatUrl, rawImageBaseUrl);
+
+  if (kind === 'chat') {
+    return {
+      suppliedApiKey: chatKey || (chatCanInheritImageKey ? imageKey : ''),
+      effectiveBaseUrl: effectiveChatUrl,
+      customBaseUrl: rawChatBaseUrl,
+      defaultUrl: chatDefaults.url,
+      defaultApiKey: chatDefaults.apiKey,
+    };
+  }
+
+  const claudeDefaults = resolveServerDefaultCredentials('claude');
+  const rawClaudeBaseUrl = config.claudeBaseUrl.trim();
+  const claudeKey = config.claudeApiKey.trim();
+  const effectiveClaudeUrl = rawClaudeBaseUrl || claudeDefaults.url;
+  const claudeCanInheritChatKey = !rawChatBaseUrl
+    ? (!effectiveChatUrl || isSameUpstreamBaseUrl(effectiveClaudeUrl, effectiveChatUrl))
+    : isSameUpstreamBaseUrl(effectiveClaudeUrl, rawChatBaseUrl);
+  const claudeCanInheritImageKey = !rawImageBaseUrl
+    ? (!effectiveImageUrl || isSameUpstreamBaseUrl(effectiveClaudeUrl, effectiveImageUrl))
+    : isSameUpstreamBaseUrl(effectiveClaudeUrl, rawImageBaseUrl);
+
+  return {
+    suppliedApiKey: claudeKey
+      || (claudeCanInheritChatKey ? chatKey : '')
+      || (claudeCanInheritImageKey ? imageKey : ''),
+    effectiveBaseUrl: effectiveClaudeUrl,
+    customBaseUrl: rawClaudeBaseUrl,
+    defaultUrl: claudeDefaults.url,
+    defaultApiKey: claudeDefaults.apiKey,
+  };
+}
+
+/** Single source of truth for whether a run request relies on server-default
+ *  credentials — shared with POST /api/runs so its 401 gate matches execution. */
+export function usesServerDefaultForRunRequest(
+  config: AppConfig,
+  mode: ChatTurnSnapshot['mode'],
+  chatApiFormat?: ChatApiFormat,
+): boolean {
+  if (mode !== 'chat') return !resolveSuppliedUserApiKey(config, 'image').suppliedApiKey;
+  const format = chatApiFormat || config.chatApiFormat;
+  return !resolveSuppliedUserApiKey(config, format === 'claude' ? 'claude' : 'chat').suppliedApiKey;
+}
+
 function imageTarget(config: AppConfig, allowServerDefaults: boolean): UpstreamTarget {
-  const defaultBaseUrl = process.env.DEFAULT_BASE_URL || '';
-  if (!config.apiKey && config.baseUrl && !isSameUpstreamBaseUrl(config.baseUrl, defaultBaseUrl)) {
+  const resolved = resolveSuppliedUserApiKey(config, 'image');
+  if (!resolved.suppliedApiKey && resolved.customBaseUrl && !isSameUpstreamBaseUrl(resolved.customBaseUrl, resolved.defaultUrl)) {
     throw new Error('自定义 Base URL 必须同时提供 API Key。');
   }
   return {
-    apiKey: config.apiKey || (allowServerDefaults ? process.env.DEFAULT_API_KEY : '') || '',
-    baseUrl: validateBaseUrl(config.baseUrl || defaultBaseUrl),
+    apiKey: resolved.suppliedApiKey || (allowServerDefaults ? resolved.defaultApiKey : ''),
+    baseUrl: validateBaseUrl(resolved.effectiveBaseUrl),
     authMode: 'bearer',
-    trustedBaseUrls: allowServerDefaults ? [defaultBaseUrl] : [],
+    trustedBaseUrls: allowServerDefaults && resolved.defaultUrl ? [resolved.defaultUrl] : [],
   };
 }
 
 function chatTarget(config: AppConfig, format: ChatApiFormat, allowServerDefaults: boolean): UpstreamTarget {
-  if (format === 'claude') {
-    const defaultBaseUrl = process.env.DEFAULT_CLAUDE_BASE_URL || process.env.DEFAULT_CHAT_BASE_URL || process.env.DEFAULT_BASE_URL || '';
-    // Same fallback chain as getChatProviderConfig (claude → chat →
-    // apiKey): a user who filled only the generic key must not hit
-    // requireApiKey after the UI considered the provider configured.
-    const suppliedApiKey = config.claudeApiKey || config.chatApiKey || config.apiKey;
-    if (!suppliedApiKey && config.claudeBaseUrl && !isSameUpstreamBaseUrl(config.claudeBaseUrl, defaultBaseUrl)) {
-      throw new Error('自定义 Claude Base URL 必须同时提供 API Key。');
-    }
-    return {
-      apiKey: suppliedApiKey || (allowServerDefaults ? process.env.DEFAULT_CLAUDE_API_KEY || process.env.DEFAULT_CHAT_API_KEY || process.env.DEFAULT_API_KEY : '') || '',
-      baseUrl: validateBaseUrl(config.claudeBaseUrl || defaultBaseUrl),
-      authMode: 'anthropic',
-      trustedBaseUrls: allowServerDefaults ? [defaultBaseUrl] : [],
-    };
-  }
-
-  const defaultBaseUrl = process.env.DEFAULT_CHAT_BASE_URL || process.env.DEFAULT_BASE_URL || '';
-  const suppliedApiKey = config.chatApiKey || config.apiKey;
-  if (!suppliedApiKey && config.chatBaseUrl && !isSameUpstreamBaseUrl(config.chatBaseUrl, defaultBaseUrl)) {
-    throw new Error('自定义 Chat Base URL 必须同时提供 API Key。');
+  const kind = format === 'claude' ? 'claude' : 'chat';
+  const resolved = resolveSuppliedUserApiKey(config, kind);
+  // Reject invalid non-empty custom base URLs directly instead of silently
+  // falling back to server defaults (which would leak the user's private key).
+  if (resolved.customBaseUrl) validateBaseUrl(resolved.customBaseUrl);
+  if (!resolved.suppliedApiKey && resolved.customBaseUrl && !isSameUpstreamBaseUrl(resolved.customBaseUrl, resolved.defaultUrl)) {
+    throw new Error(format === 'claude' ? '自定义 Claude Base URL 必须同时提供 API Key。' : '自定义 Chat Base URL 必须同时提供 API Key。');
   }
   return {
-    apiKey: suppliedApiKey || (allowServerDefaults ? process.env.DEFAULT_CHAT_API_KEY || process.env.DEFAULT_API_KEY : '') || '',
-    baseUrl: validateBaseUrl(config.chatBaseUrl || defaultBaseUrl),
-    authMode: 'bearer',
-    trustedBaseUrls: allowServerDefaults ? [defaultBaseUrl] : [],
+    apiKey: resolved.suppliedApiKey || (allowServerDefaults ? resolved.defaultApiKey : ''),
+    baseUrl: validateBaseUrl(resolved.effectiveBaseUrl),
+    authMode: format === 'claude' ? 'anthropic' : 'bearer',
+    trustedBaseUrls: allowServerDefaults && resolved.defaultUrl ? [resolved.defaultUrl] : [],
   };
 }
 
@@ -173,9 +234,10 @@ function buildErrorHint(msg: string): string {
   if (/no available channel for model/i.test(msg)) {
     return '\n当前 API 渠道没有这个模型的可用通道。请在设置中切换对应的 Base URL/API Key，或更换可用模型。';
   }
-  // Match whole-word statuses only — a bare `includes('400')` misfires on
-  // sizes like "4000" embedded in the message text.
-  const status = /\b([45]\d\d)\b/.exec(msg)?.[1];
+  // Prefer explicit leading HTTP status (e.g. "HTTP 502 ...") before scanning
+  // arbitrary numbers so dimensions like "512x512" are not misclassified as 5xx.
+  const parsedStatus = errorStatus(msg);
+  const status = parsedStatus !== null ? String(parsedStatus) : /\b(400|401|403|404|405|429|500|502|503|504)\b/.exec(msg)?.[1];
   if (status === '401') return '\nAPI Key 无效或未配置，请在设置中填写或检查 .env';
   if (status === '400') return '\n请求参数有误，请检查 Base URL 格式';
   if (status === '403') return '\n访问被拒绝，请检查 API Key 权限或 Base URL 渠道状态';
@@ -268,7 +330,7 @@ async function fetchUpstreamResponse<T>(
   body: BodyInit,
   options: AppOptions,
   signal: AbortSignal,
-  handleResponse: (response: Response) => Promise<T>,
+  handleResponse: (response: Response, attemptSignal: AbortSignal) => Promise<T>,
   contentType?: string,
 ) {
   const timeoutSec = Math.min(3600, Math.max(1, Math.floor(Number(options.timeout) || 1)));
@@ -292,7 +354,7 @@ async function fetchUpstreamResponse<T>(
       const text = await readBoundedText(response, MAX_UPSTREAM_ERROR_BODY_BYTES, true);
       throw new RequestStatusError({ status: response.status, statusText: response.statusText, text });
     }
-    return await handleResponse(response);
+    return await handleResponse(response, controller.signal);
   } catch (error) {
     if (controller.signal.aborted) {
       throw signal.aborted
@@ -325,8 +387,13 @@ async function readBoundedText(response: Response, maxBytes: number, truncate = 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      const prevTotal = total;
       total += value.byteLength;
       if (total > maxBytes) {
+        if (truncate) {
+          const remaining = Math.max(0, maxBytes - prevTotal);
+          if (remaining > 0) text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
         await reader.cancel().catch(() => {});
         if (!truncate) throw new Error('上游响应过大');
         break;
@@ -380,7 +447,7 @@ function chatResultFromParts(
 }
 
 async function generateRunTitle(run: ServerRunRecord, assistantText: string, signal: AbortSignal) {
-  if (run.historyMessages.some((message) => message.role === 'user' && message.prompt.trim())) return '';
+  if (run.historyMessages.some((message) => message.role === 'user' && (message.prompt || '').trim())) return '';
   if (!assistantText.trim()) return '';
 
   const config = runConfig(run);
@@ -492,10 +559,11 @@ function applyImageParams(target: RequestBody, request: ChatTurnSnapshot) {
 function dataUrlToBlob(dataUrl: string): Blob {
   const match = dataUrl.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
   if (!match) throw new Error('图片数据格式无效');
-  const mime = (match[1] || 'image/png').toLowerCase();
+  const rawMime = (match[1] || 'image/png').toLowerCase();
+  const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   // Crafted payloads could smuggle e.g. data:text/html blobs upstream —
   // keep the same allowlist the asset store enforces.
-  if (!/^image\/(png|jpe?g|webp|gif)$/.test(mime)) throw new Error('不支持的图片类型');
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(mime)) throw new Error('不支持的图片类型');
   const data = (match[3] || '').replace(/\s+/g, '');
   let binary: Buffer;
   try {
@@ -532,8 +600,8 @@ async function imageHitToBlob(image: ImageHit, assetSessionId: string, signal: A
   if (signal.aborted) throw new Error('任务已取消');
   if (/^https?:\/\//i.test(source)) {
     // Remote reference images go through the same SSRF validation + size/mime limits
-    // as the chat asset mirror endpoint.
-    const { bytes, mime } = await fetchRemoteImageBytes(source);
+    // as the chat asset mirror endpoint, and honor run cancellation immediately.
+    const { bytes, mime } = await fetchRemoteImageBytes(source, signal);
     if (signal.aborted) throw new Error('任务已取消');
     return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime });
   }
@@ -605,7 +673,7 @@ async function runChat(run: ServerRunRecord, signal: AbortSignal): Promise<Serve
   const target = chatTarget(config, format, runAllowsServerDefaults(run.id));
   const streaming = Boolean(run.request.streaming && run.options.streaming);
   const body: Record<string, unknown> = {
-    model: run.request.chatModel || config.chatModel,
+    model: run.request.chatModel || getChatProviderConfig(config, format).model,
     messages: buildChatMessages(run.historyMessages, run.prompt, run.request.systemPrompt || '', run.request.contextLimit),
     stream: streaming,
   };
@@ -637,9 +705,10 @@ async function runChat(run: ServerRunRecord, signal: AbortSignal): Promise<Serve
     // parseResponseBody tolerates malformed bodies: they surface as empty
     // parts → '响应为空', which is retryable — same contract as the stream
     // path instead of an unretriable raw SyntaxError.
-    const parts = extractChatResponseParts(parseResponseBody(text), format);
+    const parsed = parseResponseBody(text);
+    const parts = extractChatResponseParts(parsed, format);
     if (!parts.text.trim() && !parts.thinking.trim()) throw new Error('响应为空');
-    return { parts, debugRaw: debugRawFromResponse(text) };
+    return { parts, debugRaw: debugRawFromResponse(parsed) };
   });
   return chatResultFromParts(parts, '回复完成', 'ok', debugRaw);
 }
@@ -803,7 +872,7 @@ async function runChatStreamAttempt(
       JSON.stringify(upstreamBody),
       run.options,
       signal,
-      async (response) => {
+      async (response, attemptSignal) => {
         const contentType = response.headers.get('content-type') || '';
 
         if (!/text\/event-stream|stream/i.test(contentType)) {
@@ -822,7 +891,7 @@ async function runChatStreamAttempt(
           response.body,
           (nextParts) => partialWriter.enqueue(nextParts),
           format,
-          signal,
+          attemptSignal,
           { minEmitIntervalMs: CHAT_PARTIAL_WRITE_INTERVAL_MS },
         );
         return {
@@ -833,9 +902,9 @@ async function runChatStreamAttempt(
       'application/json',
     );
 
+    if (!parts.text.trim() && !parts.thinking.trim()) throw new Error('响应为空');
     partialWriter.enqueue(parts);
     await partialWriter.flush();
-    if (!parts.text.trim() && !parts.thinking.trim()) throw new Error('响应为空');
     return chatResultFromParts(parts, '回复完成', 'ok', debugRaw);
   } catch (error) {
     partialWriter.cancel();
@@ -917,9 +986,12 @@ export async function referenceImagesToAssets(runId: string, request: ServerRunR
   };
 }
 
-async function executeServerRun(id: string, controller: AbortController) {
+async function executeServerRun(
+  id: string,
+  controller: AbortController,
+): Promise<{ execRun: ServerRunRecord; completed: ServerRunRecord; titleSource: string } | null> {
   const run = await readServerRun(id);
-  if (!run || run.status === 'completed' || run.status === 'failed' || run.status === 'canceled') return;
+  if (!run || run.status === 'completed' || run.status === 'failed' || run.status === 'canceled') return null;
 
   // Land reference bytes as assets up front so the stored record (and the
   // public view derived from it) carries regenerable {url} refs, and the
@@ -940,7 +1012,7 @@ async function executeServerRun(id: string, controller: AbortController) {
     request: stripRequestDataUrls(execRun.request),
   }, (current) => current.status === 'queued');
   // A cancel (or another terminal write) landed between the read and the write.
-  if (!started) return;
+  if (!started) return null;
 
   try {
     const result = execRun.request.mode === 'chat'
@@ -965,20 +1037,10 @@ async function executeServerRun(id: string, controller: AbortController) {
     }, (current) => current.status === 'queued' || current.status === 'running');
 
     if (completed) {
-      try {
-        const titleSource = result.text || (result.images.length > 0 ? `生成完成 ${result.images.length} 张图片` : '');
-        const generatedTitle = await generateRunTitle(execRun, titleSource, controller.signal);
-        if (generatedTitle && completed.result) {
-          // Patch the title into the already-terminal record — the predicate
-          // keeps a racing cancel/fail write authoritative over a late title.
-          await updateServerRunIf(id, {
-            result: { ...completed.result, generatedTitle },
-          }, (current) => current.status === 'completed');
-        }
-      } catch (error) {
-        if (controller.signal.aborted) throw error;
-      }
+      const titleSource = result.text || (result.images.length > 0 ? `生成完成 ${result.images.length} 张图片` : '');
+      return { execRun, completed, titleSource };
     }
+    return null;
   } catch (error) {
     const message = errorMessage(error);
     const canceled = controller.signal.aborted || message === '任务已取消';
@@ -1005,6 +1067,7 @@ async function executeServerRun(id: string, controller: AbortController) {
       // The store may be unavailable (e.g. disk full); never rethrow here.
       console.error(`Failed to record final state for server run ${id}`, writeError);
     }
+    return null;
   }
 }
 
@@ -1016,32 +1079,50 @@ const MAX_CONCURRENT_RUNS = (() => {
   const value = Number(process.env.MAX_CONCURRENT_RUNS);
   return Number.isFinite(value) && value >= 1 ? Math.floor(value) : 4;
 })();
-let runningExecutions = 0;
-const executionWaiters = new Set<() => void>();
+const concurrency = (globalForServerRuns.serverRunConcurrency ??= {
+  runningExecutions: 0,
+  executionWaiters: new Set<() => void>(),
+});
 
-async function acquireRunSlot(signal: AbortSignal) {
-  while (runningExecutions >= MAX_CONCURRENT_RUNS) {
-    if (signal.aborted) return;
+function wakeNextWaiter() {
+  if (concurrency.runningExecutions >= MAX_CONCURRENT_RUNS) return;
+  const wake = concurrency.executionWaiters.values().next().value;
+  if (wake) {
+    concurrency.executionWaiters.delete(wake);
+    wake();
+  }
+}
+
+async function acquireRunSlot(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  while (concurrency.runningExecutions >= MAX_CONCURRENT_RUNS) {
     await new Promise<void>((resolve) => {
       const wake = () => {
         signal.removeEventListener('abort', wake);
-        executionWaiters.delete(wake);
+        concurrency.executionWaiters.delete(wake);
         resolve();
       };
-      executionWaiters.add(wake);
+      concurrency.executionWaiters.add(wake);
       signal.addEventListener('abort', wake, { once: true });
     });
+    if (signal.aborted) {
+      // If we were woken by releaseRunSlot just as we aborted, hand the free
+      // slot to the next queued waiter so it cannot deadlock.
+      wakeNextWaiter();
+      return false;
+    }
   }
-  runningExecutions += 1;
+  if (signal.aborted) {
+    wakeNextWaiter();
+    return false;
+  }
+  concurrency.runningExecutions += 1;
+  return true;
 }
 
 function releaseRunSlot() {
-  runningExecutions = Math.max(0, runningExecutions - 1);
-  const wake = executionWaiters.values().next().value;
-  if (wake) {
-    executionWaiters.delete(wake);
-    wake();
-  }
+  concurrency.runningExecutions = Math.max(0, concurrency.runningExecutions - 1);
+  wakeNextWaiter();
 }
 
 export function ensureServerRunStarted(id: string) {
@@ -1052,6 +1133,7 @@ export function ensureServerRunStarted(id: string) {
   activeControllers.set(id, controller);
   const promise = (async () => {
     const run = await readServerRun(id);
+    if (controller.signal.aborted) return;
     // A persisted 'running' record reaching this point is orphaned — its
     // executor died with the process (a live one would have returned from
     // activeRuns above) and its request payload was stripped at the running
@@ -1082,15 +1164,26 @@ export function ensureServerRunStarted(id: string) {
       }, (current) => current.status === 'queued' || current.status === 'running');
       return;
     }
-    await acquireRunSlot(controller.signal);
-    // Aborted-while-waiting exits acquire without holding a slot, so there is
-    // nothing to release — and executeServerRun would no-op on the canceled
-    // record anyway.
-    if (!controller.signal.aborted) {
+    const acquired = await acquireRunSlot(controller.signal);
+    if (!acquired) return;
+    let titleJob: { execRun: ServerRunRecord; completed: ServerRunRecord; titleSource: string } | null = null;
+    try {
+      titleJob = await executeServerRun(id, controller);
+    } finally {
+      // Release the concurrency slot before post-completion title generation
+      // (which can take up to 20s) so queued primary runs start immediately.
+      releaseRunSlot();
+    }
+    if (titleJob && !controller.signal.aborted) {
       try {
-        await executeServerRun(id, controller);
-      } finally {
-        releaseRunSlot();
+        const generatedTitle = await generateRunTitle(titleJob.execRun, titleJob.titleSource, controller.signal);
+        if (generatedTitle && titleJob.completed.result) {
+          await updateServerRunIf(id, {
+            result: { ...titleJob.completed.result, generatedTitle },
+          }, (current) => current.status === 'completed');
+        }
+      } catch {
+        // Best effort only; the primary run is already completed.
       }
     }
   })().catch((error) => {
@@ -1108,16 +1201,16 @@ export function ensureServerRunStarted(id: string) {
 
 export async function cancelServerRun(id: string) {
   activeControllers.get(id)?.abort();
-  runtimeSecrets.delete(id);
-  const existing = await readServerRun(id);
-  // The predicate runs inside the store's write queue, so a run that reached a
-  // terminal state between the abort signal and the write cannot be clobbered.
-  await updateServerRunIf(id, {
+  // Live executors clean up runtimeSecrets in their own .finally() so an
+  // in-flight resultImagesToAssets call does not lose assetSessionId mid-save.
+  if (!activeRuns.has(id)) runtimeSecrets.delete(id);
+  // Single atomic queue turn: strips current.request without a separate read.
+  await updateServerRunIf(id, (existing) => ({
     status: 'canceled',
     error: '用户已取消本次请求。',
     completedAt: Date.now(),
     historyMessages: [],
-    ...(existing ? { request: stripRequestDataUrls(existing.request) } : {}),
+    request: stripRequestDataUrls(existing.request),
     result: {
       prompt: '用户已取消本次请求。',
       images: [],
@@ -1128,5 +1221,5 @@ export async function cancelServerRun(id: string) {
       statusText: '已取消',
       statusType: 'warn',
     },
-  }, (run) => run.status === 'queued' || run.status === 'running');
+  }), (run) => run.status === 'queued' || run.status === 'running');
 }

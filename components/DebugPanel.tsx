@@ -12,10 +12,11 @@ export default function DebugPanel() {
   const { lang, t } = useI18n();
   const { dragStyle, onTitlePointerDown } = useWindowDrag();
 
-  // Escape closes it through the shared layer stack like every other overlay.
+  // Non-modal Escape registration: responds to Escape without blocking D
+  // toggle, image drop/paste, or modal focus restoration.
   useEffect(() => {
     if (!debugVisible) return;
-    return registerModalLayer('debug-panel', toggleDebug);
+    return registerModalLayer('debug-panel', toggleDebug, null, { modal: false });
   }, [debugVisible, toggleDebug]);
 
   return (

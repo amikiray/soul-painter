@@ -21,43 +21,51 @@ interface ImageContextValue {
   persistMask: (canvas: HTMLCanvasElement) => void;
 }
 
-const ImageContext = createContext<ImageContextValue | undefined>(undefined);
-
-function pruneSelectedIndices(indices: Set<number>, imageCount: number) {
-  let changed = false;
-  const next = new Set<number>();
-  for (const index of indices) {
-    if (index >= 0 && index < imageCount) {
-      next.add(index);
-    } else {
-      changed = true;
-    }
-  }
-  return changed ? next : indices;
+interface ImageState {
+  images: ImageRef[];
+  selectedIndices: Set<number>;
+  editingIndex: number;
 }
 
+const EMPTY_STATE: ImageState = {
+  images: [],
+  selectedIndices: new Set(),
+  editingIndex: -1,
+};
+
+const ImageContext = createContext<ImageContextValue | undefined>(undefined);
+
 export function ImageProvider({ children }: { children: React.ReactNode }) {
-  const [images, setImages] = useState<ImageRef[]>([]);
-  const [editingIndex, setEditingIndex] = useState(-1);
-  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [state, setState] = useState<ImageState>(EMPTY_STATE);
   const [pendingCount, setPendingCount] = useState(0);
   const [compressingCount, setCompressingCount] = useState(0);
-  const imagesRef = useRef<ImageRef[]>(images);
-  const pendingAppendedRef = useRef(0);
+  const stateRef = useRef<ImageState>(state);
+  const committedUrlsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
   // Bumped by clearAll so an in-flight addFiles batch landing afterwards is
   // discarded instead of resurrecting cleared refs.
   const addEpochRef = useRef(0);
-  const safeSelectedIndices = useMemo(
-    () => pruneSelectedIndices(selectedIndices, images.length),
-    [selectedIndices, images.length],
-  );
-  const safeEditingIndex = editingIndex >= 0 && editingIndex < images.length ? editingIndex : -1;
   const compressing = compressingCount > 0;
 
+  // Revoke departed objectUrls post-commit so multi-remove loops, rapid
+  // double-clicks, and clearAll racing addFiles never leak or revoke live URLs.
   useEffect(() => {
-    imagesRef.current = images;
-    pendingAppendedRef.current = 0;
-  }, [images]);
+    stateRef.current = state;
+    const currentUrls = new Set(state.images.map((img) => img.objectUrl).filter(Boolean));
+    for (const url of committedUrlsRef.current) {
+      if (!currentUrls.has(url)) URL.revokeObjectURL(url);
+    }
+    committedUrlsRef.current = currentUrls;
+  }, [state]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const url of committedUrlsRef.current) URL.revokeObjectURL(url);
+      committedUrlsRef.current.clear();
+    };
+  }, []);
 
   const addFiles = useCallback(async (fileList: FileList | File[]) => {
     const candidates = Array.from(fileList).filter(
@@ -77,6 +85,8 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
         console.warn(`图片处理失败，已丢弃文件 ${candidates[index]?.name ?? index}`, result.reason);
         return [];
       });
+      if (succeeded.length === 0 || !mountedRef.current || addEpochRef.current !== epoch) return;
+
       const newImages: ImageRef[] = [];
       try {
         for (const { file, originalSize, compressed, naturalWidth, naturalHeight } of succeeded) {
@@ -91,93 +101,98 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
           });
         }
       } catch (error) {
-        // A mid-loop createObjectURL failure must not leak the URLs minted
-        // for earlier items — they were never committed to `images`.
+        // A mid-loop createObjectURL failure must not leak earlier URLs.
         for (const img of newImages) URL.revokeObjectURL(img.objectUrl);
         throw error;
       }
 
-      // clearAll during compression bumps the epoch — a stale batch must not
-      // resurrect cleared refs (and auto-select them).
-      if (addEpochRef.current !== epoch) {
+      if (!mountedRef.current || addEpochRef.current !== epoch) {
         for (const img of newImages) URL.revokeObjectURL(img.objectUrl);
         return;
       }
 
-      const startIndex = imagesRef.current.length + pendingAppendedRef.current;
-      pendingAppendedRef.current += newImages.length;
-      setImages((prev) => [...prev, ...newImages]);
-      setSelectedIndices((prevSel) => {
-        const merged = new Set(pruneSelectedIndices(prevSel, startIndex));
-        for (let i = startIndex; i < startIndex + newImages.length; i++) merged.add(i);
-        return merged;
+      // Single atomic state update keeps images and selectedIndices strictly in sync
+      // even when removeImage and addFiles land in the same render batch.
+      setState((prev) => {
+        const startIndex = prev.images.length;
+        const nextSelected = new Set(prev.selectedIndices);
+        for (let i = startIndex; i < startIndex + newImages.length; i += 1) {
+          nextSelected.add(i);
+        }
+        return {
+          images: [...prev.images, ...newImages],
+          selectedIndices: nextSelected,
+          editingIndex: prev.editingIndex,
+        };
       });
     } catch (error) {
       console.warn('图片处理失败，已丢弃本批次文件', error);
     } finally {
-      setPendingCount((count) => Math.max(0, count - candidates.length));
-      setCompressingCount((count) => Math.max(0, count - 1));
+      if (mountedRef.current) {
+        setPendingCount((count) => Math.max(0, count - candidates.length));
+        setCompressingCount((count) => Math.max(0, count - 1));
+      }
     }
   }, []);
 
   const toggleSelect = useCallback((i: number) => {
-    if (i < 0 || i >= images.length) return;
-    setSelectedIndices((prev) => {
-      const next = new Set(prev);
-      if (next.has(i)) next.delete(i);
-      else next.add(i);
-      return next;
+    setState((prev) => {
+      if (i < 0 || i >= prev.images.length) return prev;
+      const nextSelected = new Set(prev.selectedIndices);
+      if (nextSelected.has(i)) nextSelected.delete(i);
+      else nextSelected.add(i);
+      return { ...prev, selectedIndices: nextSelected };
     });
-  }, [images.length]);
+  }, []);
 
   const removeImage = useCallback((i: number) => {
-    if (i < 0 || i >= images.length) return;
-    setImages((prev) => {
-      const img = prev[i];
-      if (img?.objectUrl) URL.revokeObjectURL(img.objectUrl);
-      const updated = [...prev];
-      updated.splice(i, 1);
-      return updated;
-    });
-    setEditingIndex((prev) => {
-      if (prev === i) return -1;
-      if (prev > i) return prev - 1;
-      return prev;
-    });
-    setSelectedIndices((prev) => {
-      const next = new Set<number>();
-      for (const idx of prev) {
+    setState((prev) => {
+      if (i < 0 || i >= prev.images.length) return prev;
+      const nextImages = [...prev.images];
+      nextImages.splice(i, 1);
+      const nextSelected = new Set<number>();
+      for (const idx of prev.selectedIndices) {
         if (idx === i) continue;
-        next.add(idx > i ? idx - 1 : idx);
+        nextSelected.add(idx > i ? idx - 1 : idx);
       }
-      return next;
+      const nextEditing = prev.editingIndex === i
+        ? -1
+        : prev.editingIndex > i
+          ? prev.editingIndex - 1
+          : prev.editingIndex;
+      return {
+        images: nextImages,
+        selectedIndices: nextSelected,
+        editingIndex: nextEditing,
+      };
     });
-  }, [images.length]);
+  }, []);
 
   const openEditor = useCallback((i: number) => {
-    if (i < 0 || i >= images.length) return;
-    // Undecodable refs (corrupt file, unsupported codec) carry
-    // naturalWidth=0 — painting a mask over them can never produce a
-    // coherent edit region.
-    if (!images[i]?.naturalWidth) return;
-    setEditingIndex(i);
-  }, [images]);
+    setState((prev) => {
+      if (i < 0 || i >= prev.images.length) return prev;
+      // Undecodable refs (corrupt file, unsupported codec) carry
+      // naturalWidth=0 — painting a mask over them can never produce a
+      // coherent edit region.
+      if (!prev.images[i]?.naturalWidth) return prev;
+      return { ...prev, editingIndex: i };
+    });
+  }, []);
 
   const closeEditor = useCallback(() => {
-    setEditingIndex(-1);
+    setState((prev) => (prev.editingIndex === -1 ? prev : { ...prev, editingIndex: -1 }));
   }, []);
 
   const clearAll = useCallback(() => {
     addEpochRef.current += 1;
-    images.forEach((img) => { if (img.objectUrl) URL.revokeObjectURL(img.objectUrl); });
-    setImages([]);
-    setEditingIndex(-1);
-    setSelectedIndices(new Set());
-  }, [images]);
+    setState(EMPTY_STATE);
+  }, []);
 
   const persistMask = useCallback((canvas: HTMLCanvasElement) => {
-    if (editingIndex < 0) return;
-    const img = imagesRef.current[editingIndex];
+    const current = stateRef.current;
+    const idx = current.editingIndex;
+    if (idx < 0) return;
+    const img = current.images[idx];
     if (!img) return;
     if (!img.naturalWidth) {
       console.warn('persistMask: 图片缺少 naturalWidth，已丢弃本次蒙版');
@@ -187,26 +202,48 @@ export function ImageProvider({ children }: { children: React.ReactNode }) {
     const out = document.createElement('canvas');
     out.width = img.naturalWidth;
     out.height = img.naturalHeight;
-    out.getContext('2d')!.drawImage(canvas, 0, 0, out.width, out.height);
+    const ctx = out.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(canvas, 0, 0, out.width, out.height);
     const hasStrokes = canvasHasStrokes(out);
-    setImages((prev) => {
-      const updated = [...prev];
-      const target = updated[editingIndex];
+    setState((prev) => {
+      const target = prev.images[idx];
       if (!target) return prev;
-      updated[editingIndex] = { ...target, maskCanvas: hasStrokes ? out : null, maskHasStrokes: hasStrokes };
-      return updated;
+      const updated = [...prev.images];
+      updated[idx] = { ...target, maskCanvas: hasStrokes ? out : null, maskHasStrokes: hasStrokes };
+      return { ...prev, images: updated };
     });
-  }, [editingIndex, closeEditor]);
+  }, [closeEditor]);
 
-  const hasImages = images.length > 0 || pendingCount > 0;
+  const hasImages = state.images.length > 0 || pendingCount > 0;
 
   const value = useMemo(() => ({
-    images, editingIndex: safeEditingIndex, selectedIndices: safeSelectedIndices, compressing, pendingCount,
-    addFiles, removeImage, openEditor, closeEditor, clearAll, toggleSelect,
-    hasImages, persistMask,
-  }), [images, safeEditingIndex, safeSelectedIndices, compressing, pendingCount,
-    addFiles, removeImage, openEditor, closeEditor, clearAll, toggleSelect,
-    hasImages, persistMask]);
+    images: state.images,
+    editingIndex: state.editingIndex,
+    selectedIndices: state.selectedIndices,
+    compressing,
+    pendingCount,
+    addFiles,
+    removeImage,
+    openEditor,
+    closeEditor,
+    clearAll,
+    toggleSelect,
+    hasImages,
+    persistMask,
+  }), [
+    state,
+    compressing,
+    pendingCount,
+    addFiles,
+    removeImage,
+    openEditor,
+    closeEditor,
+    clearAll,
+    toggleSelect,
+    hasImages,
+    persistMask,
+  ]);
 
   return <ImageContext.Provider value={value}>{children}</ImageContext.Provider>;
 }

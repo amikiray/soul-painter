@@ -13,9 +13,7 @@ export default function VersionTap() {
   const { setStatus } = useChat();
   const { t } = useI18n();
   const [tapping, setTapping] = useState(false);
-  const [locallyUnlocked, setLocallyUnlocked] = useState(false);
-  const titleUnlocked = modelGateUnlocked || locallyUnlocked;
-  const localTapsRef = useRef(0);
+  const confirmedTapsRef = useRef(0);
   const pendingTapsRef = useRef(0);
   const processingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -47,6 +45,7 @@ export default function VersionTap() {
       while (pendingTapsRef.current > 0) {
         pendingTapsRef.current -= 1;
         latest = await postVersionTap();
+        confirmedTapsRef.current = Math.min(MODEL_GATE_UNLOCK_TAPS, confirmedTapsRef.current + 1);
         if (latest?.unlocked) {
           pendingTapsRef.current = 0;
           break;
@@ -55,11 +54,10 @@ export default function VersionTap() {
 
       if (!mountedRef.current) return;
       if (latest?.unlocked) {
-        setLocallyUnlocked(true);
         setModelGateUnlocked(true);
         setStatus(t('modelUnlocked'), 'ok');
       } else {
-        const taps = Math.min(localTapsRef.current, MODEL_GATE_UNLOCK_TAPS);
+        const taps = Math.min(confirmedTapsRef.current, MODEL_GATE_UNLOCK_TAPS);
         setStatus(t('tapRecorded', { taps, total: MODEL_GATE_UNLOCK_TAPS }), 'warn');
       }
     } catch {
@@ -74,13 +72,8 @@ export default function VersionTap() {
     }
   };
 
-  const handleVersionClick = async () => {
-    if (!modelGateEnabled || titleUnlocked) return;
-    localTapsRef.current += 1;
-    if (localTapsRef.current >= MODEL_GATE_UNLOCK_TAPS) {
-      setLocallyUnlocked(true);
-      setModelGateUnlocked(true);
-    }
+  const handleVersionClick = () => {
+    if (!modelGateEnabled || modelGateUnlocked) return;
     pendingTapsRef.current += 1;
     void flushPendingTaps();
   };

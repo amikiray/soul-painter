@@ -74,7 +74,12 @@ export function persistSessionSyncAuth(auth: ChatSyncAuth, syncedAt: number) {
   }
 }
 
-export async function loadChatState(): Promise<{ sessions: ChatSession[]; activeSessionId: string; loadFailed?: boolean }> {
+export async function loadChatState(): Promise<{
+  sessions: ChatSession[];
+  activeSessionId: string;
+  tombstones: ChatSyncTombstone[];
+  loadFailed?: boolean;
+}> {
   try {
     const rawSessions = await get(CHAT_SESSIONS_STORAGE_KEY);
     const storedSessions = normalizeStoredSessions(
@@ -121,10 +126,12 @@ export async function loadChatState(): Promise<{ sessions: ChatSession[]; active
 
     await migrateLegacyPromptToSession(activeSessionId);
 
-    return loadFailed ? { sessions, activeSessionId, loadFailed } : { sessions, activeSessionId };
+    return loadFailed
+      ? { sessions, activeSessionId, tombstones, loadFailed }
+      : { sessions, activeSessionId, tombstones };
   } catch {
     const session = createEmptySession();
-    return { sessions: [session], activeSessionId: session.id, loadFailed: true };
+    return { sessions: [session], activeSessionId: session.id, tombstones: [], loadFailed: true };
   }
 }
 
@@ -150,9 +157,18 @@ export function removeSessionPrompt(sessionId: string) {
   }
 }
 
+function toPersistableImageHit(value: ImageHit): ImageHit | null {
+  // Keep both local chat-asset URLs and valid remote http(s) URLs (when asset
+  // mirroring transiently failed), while stripping heavy inline dataUrls.
+  const stored = toStoredChatImageHit(value);
+  if (stored) return stored;
+  const remoteUrl = normalizeChatImageUrl(value.url);
+  return remoteUrl ? { url: remoteUrl } : null;
+}
+
 export function stripHeavyMessageData(message: ChatMessage): ChatMessage {
   const images = message.images
-    .map(toStoredChatImageHit)
+    .map(toPersistableImageHit)
     .filter((image): image is ImageHit => image !== null);
 
   return {
@@ -167,9 +183,9 @@ export function stripHeavyTurnSnapshotData(request: ChatTurnSnapshot | undefined
   if (!request) return undefined;
   const referenceImages = request.referenceImages
     .map((reference) => {
-      const image = toStoredChatImageHit(reference.image);
+      const image = toPersistableImageHit(reference.image);
       if (!image) return null;
-      const mask = reference.mask ? toStoredChatImageHit(reference.mask) : null;
+      const mask = reference.mask ? toPersistableImageHit(reference.mask) : null;
       return mask ? { image, mask } : { image };
     })
     .filter((reference): reference is ChatReferenceImage => reference !== null);
@@ -181,37 +197,38 @@ export async function persistStoredSessions(
   activeSessionId: string,
   shouldAbort?: () => boolean,
 ) {
-  const sessionCaps = [CHAT_SESSIONS_MAX, 10, 5, 1];
-  const messageCaps = [CHAT_MESSAGES_MAX, 50, 20, 5, 0];
+  // Graceful degradation: trim message depth and older sessions in stages
+  // without ever wiping all messages (messageCap=0) or deleting existing IDB
+  // state on transient errors.
+  const caps: Array<[number, number]> = [
+    [CHAT_SESSIONS_MAX, CHAT_MESSAGES_MAX],
+    [CHAT_SESSIONS_MAX, 50],
+    [10, 50],
+    [10, 20],
+    [5, 20],
+    [1, 20],
+    [1, 5],
+  ];
 
-  for (const sessionCap of sessionCaps) {
-    for (const messageCap of messageCaps) {
-      // The caller's cancelled/cleared guards were evaluated before these
-      // awaits resolved — re-check right before every write.
-      if (shouldAbort?.()) return;
-      const payload = sessions.slice(0, sessionCap).map((session) => ({
-        ...session,
-        messages: (messageCap === 0 ? [] : session.messages.slice(-messageCap)).map(stripHeavyMessageData),
-      }));
-
-      try {
-        await set(CHAT_SESSIONS_STORAGE_KEY, JSON.stringify(payload));
-        if (shouldAbort?.()) return;
-        await set(ACTIVE_CHAT_SESSION_STORAGE_KEY, activeSessionId);
-        if (shouldAbort?.()) return;
-        await del(CHAT_MESSAGES_STORAGE_KEY);
-        return;
-      } catch {
-        // Try a smaller storage payload below.
-      }
-    }
-  }
-
-  try {
+  for (const [sessionCap, messageCap] of caps) {
+    // The caller's cancelled/cleared guards were evaluated before these
+    // awaits resolved — re-check right before every write.
     if (shouldAbort?.()) return;
-    await del(CHAT_SESSIONS_STORAGE_KEY);
-  } catch {
-    // ignore
+    const payload = sessions.slice(0, sessionCap).map((session) => ({
+      ...session,
+      messages: session.messages.slice(-messageCap).map(stripHeavyMessageData),
+    }));
+
+    try {
+      await set(CHAT_SESSIONS_STORAGE_KEY, JSON.stringify(payload));
+      if (shouldAbort?.()) return;
+      await set(ACTIVE_CHAT_SESSION_STORAGE_KEY, activeSessionId);
+      if (shouldAbort?.()) return;
+      await del(CHAT_MESSAGES_STORAGE_KEY);
+      return;
+    } catch {
+      // Try a smaller storage payload below.
+    }
   }
 }
 
@@ -229,15 +246,10 @@ export async function prepareMessagesForStorage(messages: ChatMessage[]): Promis
     const memoryImages: ImageHit[] = [];
 
     for (const image of message.images) {
-      const url = await imageHitToStoredUrl(image);
-      if (url) {
-        const storedImage = { url };
-        storedImages.push(storedImage);
-        memoryImages.push(storedImage);
-        if (!image.url || image.url !== url) changed = true;
-      } else if (image.dataUrl) {
-        memoryImages.push({ dataUrl: image.dataUrl });
-      }
+      const preparedImage = await prepareImageHitForStorage(image);
+      changed = changed || preparedImage.changed;
+      if (preparedImage.storedImage) storedImages.push(preparedImage.storedImage);
+      if (preparedImage.memoryImage) memoryImages.push(preparedImage.memoryImage);
     }
 
     const preparedRequest = await prepareTurnSnapshotForStorage(message.request);

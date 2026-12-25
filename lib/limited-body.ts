@@ -5,7 +5,10 @@ export async function readLimitedBody(
   maxBytes: number,
 ): Promise<{ body: ArrayBuffer } | { tooLarge: true }> {
   const declared = Number(source.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) return { tooLarge: true };
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await source.body?.cancel().catch(() => undefined);
+    return { tooLarge: true };
+  }
   if (!source.body) return { body: new ArrayBuffer(0) };
 
   const reader = source.body.getReader();

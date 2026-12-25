@@ -1,11 +1,8 @@
-import { timingSafeEqual } from 'node:crypto';
-
-function isTruthy(value: string | undefined) {
-  return ['1', 'true', 'yes', 'on'].includes((value || '').trim().toLowerCase());
-}
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { isTruthyEnv } from '@/lib/env';
 
 export function allowAnonymousDefaultApiKey() {
-  return isTruthy(process.env.ALLOW_ANONYMOUS_DEFAULT_API_KEY);
+  return isTruthyEnv(process.env.ALLOW_ANONYMOUS_DEFAULT_API_KEY);
 }
 
 export function serverDefaultAccessRequired() {
@@ -19,9 +16,11 @@ export function hasServerAccessToken() {
 export function isServerAccessTokenValid(value: string | null | undefined) {
   const expected = process.env.SERVER_ACCESS_TOKEN?.trim() || '';
   if (!expected || !value) return false;
-  const actualBuffer = Buffer.from(value.trim());
-  const expectedBuffer = Buffer.from(expected);
-  return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer);
+  // Hash both sides to fixed length before timingSafeEqual so token byte
+  // length is not leaked through an early length mismatch.
+  const actualHash = createHash('sha256').update(value.trim()).digest();
+  const expectedHash = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(actualHash, expectedHash);
 }
 
 export function assertServerDefaultAccess(value: string | null | undefined) {

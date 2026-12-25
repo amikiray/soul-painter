@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createHash, timingSafeEqual } from 'crypto';
 import type { ServerRunCreatePayload } from '@/lib/server-runs';
 import {
   toPublicServerRun,
   type ServerRunRecord,
 } from '@/lib/server-runs';
+import { hashRunAccessToken, isAuthorizedRun } from '@/lib/server-run-auth';
+import { isRecord } from '@/lib/api-parsers';
 import { createServerRun, readServerRuns } from '@/lib/server-run-store';
-import { ensureServerRunStarted, registerServerRunRuntimeSecrets } from '@/lib/server-runner';
+import { ensureServerRunStarted, registerServerRunRuntimeSecrets, usesServerDefaultForRunRequest } from '@/lib/server-runner';
 import { assertServerDefaultAccess, serverDefaultAccessAuthorized } from '@/lib/server-access';
 import {
   getRandomModelGateMessage,
@@ -25,6 +26,7 @@ export const dynamic = 'force-dynamic';
 const RUN_CREATE_MAX_BODY_BYTES = 32 * 1024 * 1024;
 const RUN_CREATE_RATE_LIMIT = 60;
 const RUN_QUERY_RATE_LIMIT = 240;
+const RUN_INGRESS_RATE_LIMIT = RUN_CREATE_RATE_LIMIT + RUN_QUERY_RATE_LIMIT;
 const RUN_CREATE_RATE_WINDOW_MS = 60_000;
 const RUN_TIMEOUT_MAX_SEC = 3600;
 // Shares the `asset-session:` bucket with /api/chat-assets: this route now
@@ -36,10 +38,6 @@ const ASSET_SESSION_MINT_WINDOW_MS = 60 * 60 * 1000;
 
 interface ServerRunQueryPayload {
   items: Array<{ id: string; accessToken: string }>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function isRunPayload(value: unknown): value is ServerRunCreatePayload {
@@ -125,20 +123,6 @@ function isRunQueryPayload(value: unknown): value is ServerRunQueryPayload {
     ));
 }
 
-function hashAccessToken(runId: string, token: string) {
-  return createHash('sha256').update(`${runId}\0${token}`).digest('hex');
-}
-
-function safeEqual(value: string, expected: string) {
-  const valueBuffer = Buffer.from(value);
-  const expectedBuffer = Buffer.from(expected);
-  return valueBuffer.length === expectedBuffer.length && timingSafeEqual(valueBuffer, expectedBuffer);
-}
-
-function isAuthorizedRun(run: ServerRunRecord, token: string) {
-  return !!token && safeEqual(hashAccessToken(run.id, token), run.accessTokenHash);
-}
-
 // Explicit allowlist of non-secret fields the stored record needs (model
 // names/format for execution and title generation). Credentials and base URLs
 // live in runtimeSecrets so the on-disk record never carries them.
@@ -177,15 +161,7 @@ function sanitizeConfig(config: ServerRunCreatePayload['config']): ServerRunCrea
 }
 
 function usesServerDefaultForPrimaryRequest(payload: ServerRunCreatePayload) {
-  if (payload.request.mode !== 'chat') return !payload.config.apiKey;
-  // Mirror the executor's format resolution and credential fallback
-  // (server-runner chatTarget: claudeApiKey || chatApiKey || apiKey) — a
-  // narrower check here 401s requests whose user key would have worked.
-  const format = payload.request.chatApiFormat || payload.config.chatApiFormat;
-  if (format === 'claude') {
-    return !(payload.config.claudeApiKey || payload.config.chatApiKey || payload.config.apiKey);
-  }
-  return !(payload.config.chatApiKey || payload.config.apiKey);
+  return usesServerDefaultForRunRequest(payload.config, payload.request.mode, payload.request.chatApiFormat);
 }
 
 function pickRuntimeCredentials(config: ServerRunCreatePayload['config']) {
@@ -211,16 +187,19 @@ async function validateModelGate(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  // Cheap pre-check so request floods are rejected before the body is read.
-  if (isRateLimited(`runs:${clientIp(request)}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
-    return NextResponse.json({ error: '任务创建过于频繁，请稍后再试' }, { status: 429 });
+  // Pre-read ingress gate uses the combined query+create ceiling so exhausting
+  // the 60/min create bucket never blocks polling active runs (240/min).
+  const ip = clientIp(request);
+  if (isRateLimited(`runs-ingress:${ip}`, RUN_INGRESS_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
+    return NextResponse.json({ error: '任务查询过于频繁，请稍后再试' }, { status: 429 });
   }
+  checkRateLimit(`runs-ingress:${ip}`, RUN_INGRESS_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
 
   const limited = await readLimitedText(request, RUN_CREATE_MAX_BODY_BYTES);
   if ('tooLarge' in limited) {
     // Malformed/oversized bodies still consume create budget — otherwise a
     // flood of unparseable garbage bypasses the limiter entirely.
-    checkRateLimit(`runs:${clientIp(request)}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
+    checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
     return NextResponse.json({ error: '任务数据过大' }, { status: 413 });
   }
   const rawBody = limited.text;
@@ -229,7 +208,7 @@ export async function POST(request: NextRequest) {
   try {
     body = JSON.parse(rawBody || '{}');
   } catch {
-    checkRateLimit(`runs:${clientIp(request)}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
+    checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
     return NextResponse.json({ error: '任务数据格式错误' }, { status: 400 });
   }
 
@@ -237,7 +216,7 @@ export async function POST(request: NextRequest) {
     if (isRunQueryPayload(body)) {
       // The create-path checkRateLimit below is skipped on this branch, so the
       // query path counts against its own (looser) bucket.
-      if (!checkRateLimit(`runs-query:${clientIp(request)}`, RUN_QUERY_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
+      if (!checkRateLimit(`runs-query:${ip}`, RUN_QUERY_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
         return NextResponse.json({ error: '任务查询过于频繁，请稍后再试' }, { status: 429 });
       }
       const items = body.items
@@ -293,7 +272,7 @@ export async function POST(request: NextRequest) {
     request: body.request,
     historyMessages: body.historyMessages,
     lang: body.lang === 'en' || body.lang === 'zh' ? body.lang : undefined,
-    accessTokenHash: hashAccessToken(body.id, body.accessToken),
+    accessTokenHash: hashRunAccessToken(body.id, body.accessToken),
     status: 'queued',
     createdAt: now,
     updatedAt: now,

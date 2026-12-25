@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import type { NextRequest, NextResponse } from 'next/server';
 import { CHAT_ASSET_SESSION_COOKIE } from '@/lib/constants';
 import { prepareDatabase, prisma } from '@/lib/prisma';
+import { isTrustedProxy } from '@/lib/rate-limit';
 
 const USER_SESSION_TOKEN_PATTERN = /^usr_([a-f0-9]{32})\.([a-f0-9-]{1,64})\.([a-f0-9]{64})$/;
 const ANONYMOUS_SIGNED_SESSION_PATTERN = /^([a-f0-9]{32})\.([a-f0-9]{64})$/;
@@ -18,11 +19,11 @@ export interface ChatAssetSession {
 
 export type ChatAssetUserSecretResolver = (userId: string) => Promise<string | null>;
 
-// Per-process fallback: with no configured secret the old code accepted any
-// well-formed id UNSIGNED — a known session id then granted full read/write
-// to that session's assets. Anonymous sessions dying with the process is
-// consistent with runtimeSecrets being memory-only anyway.
-let fallbackAnonymousSecret = '';
+// Per-process fallback pinned on globalThis so separate Next.js route bundles
+// share one signing secret when no env secret is configured.
+const globalForAssetSession = globalThis as typeof globalThis & {
+  __soulPainterFallbackAssetSecret?: string;
+};
 function anonymousSessionSecret() {
   const configured = (
     process.env.CHAT_ASSET_SESSION_SECRET
@@ -31,8 +32,8 @@ function anonymousSessionSecret() {
     || ''
   ).trim();
   if (configured) return configured;
-  if (!fallbackAnonymousSecret) fallbackAnonymousSecret = randomBytes(32).toString('hex');
-  return fallbackAnonymousSecret;
+  globalForAssetSession.__soulPainterFallbackAssetSecret ??= randomBytes(32).toString('hex');
+  return globalForAssetSession.__soulPainterFallbackAssetSecret;
 }
 
 function signAnonymousSessionId(sessionId: string, secret: string) {
@@ -77,7 +78,17 @@ function safeEqualHex(a: string, b: string) {
 // briefly; negatives stay uncached so a just-created account resolves
 // immediately, and the map is bounded.
 const USER_SECRET_CACHE_MS = 60_000;
-const userSecretCache = new Map<string, { secret: string; at: number }>();
+// Pin on globalThis so /api/chat-sync secret upgrades immediately update the
+// cache observed by /api/chat-assets and /api/runs route bundles.
+const globalForUserSecretCache = globalThis as typeof globalThis & {
+  __soulPainterUserSecretCache?: Map<string, { secret: string; at: number }>;
+};
+const userSecretCache = (globalForUserSecretCache.__soulPainterUserSecretCache ??= new Map());
+
+export function setUserSecretCache(userId: string, secret: string) {
+  if (userSecretCache.size > 500) userSecretCache.clear();
+  userSecretCache.set(userId, { secret, at: Date.now() });
+}
 
 async function resolveUserSecretFromDatabase(userId: string) {
   const cached = userSecretCache.get(userId);
@@ -92,8 +103,7 @@ async function resolveUserSecretFromDatabase(userId: string) {
   });
   const secret = user?.secret || null;
   if (secret) {
-    if (userSecretCache.size > 500) userSecretCache.clear();
-    userSecretCache.set(userId, { secret, at: Date.now() });
+    setUserSecretCache(userId, secret);
   } else {
     userSecretCache.delete(userId);
   }
@@ -149,10 +159,16 @@ export function shouldUseSecureCookie(request: NextRequest) {
   if (configured === '1' || configured === 'true') return true;
   if (configured === '0' || configured === 'false') return false;
 
-  // Deployments should have nginx overwrite `X-Forwarded-Proto: $scheme` so
-  // this reflects the real client-facing scheme, not a spoofable header.
-  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
-  if (forwardedProto) return forwardedProto === 'https';
+  // Only honor X-Forwarded-Proto when TRUST_PROXY is enabled, reading the
+  // rightmost entry appended by the trusted proxy (matching clientIp).
+  if (isTrustedProxy()) {
+    const forwardedProto = request.headers.get('x-forwarded-proto')
+      ?.split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean)
+      .pop();
+    if (forwardedProto) return forwardedProto === 'https';
+  }
   return request.nextUrl.protocol === 'https:';
 }
 

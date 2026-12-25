@@ -22,7 +22,6 @@ import {
 
 import {
   type ChatSyncAuth,
-  loadSyncTombstones,
   readSessionSyncAuth,
   persistSessionSyncAuth,
   loadChatState,
@@ -33,7 +32,7 @@ import {
 
 import { useChatSync, type ChatSyncSnapshot, type ChatSyncResult } from '@/lib/storage/chat-sync';
 import { readPendingServerRuns } from '@/lib/server-runs';
-import { isLocalDataCleared } from '@/lib/local-data-cleared';
+import { clearLocalDataClearedMarker, isLocalDataCleared } from '@/lib/local-data-cleared';
 
 export interface ChatMessage {
   id: string;
@@ -144,17 +143,11 @@ interface ChatContextValue {
   clearChat: () => void;
 }
 
-function sessionTitleCacheKey(messages: ChatMessage[]) {
-  const last = messages[messages.length - 1];
-  const firstUser = messages.find((message) => message.role === 'user');
-  return `${messages.map((message) => message.id).join('|')}|${last?.thinkingDone ?? ''}|${last?.images.length ?? 0}|${firstUser?.prompt.length ?? 0}|${firstUser?.prompt.slice(0, 32) ?? ''}`;
-}
-
 const ChatContext = createContext<ChatContextValue | undefined>(undefined);
 export function ChatProvider({ children }: { children: React.ReactNode }) {
-  const [initialState, setInitialState] = useState(createFallbackChatState);
-  const [sessions, setSessions] = useState<ChatSession[]>(initialState.sessions);
-  const [activeSessionId, setActiveSessionId] = useState(initialState.activeSessionId);
+  const fallbackState = useMemo(() => createFallbackChatState(), []);
+  const [sessions, setSessions] = useState<ChatSession[]>(fallbackState.sessions);
+  const [activeSessionId, setActiveSessionId] = useState(fallbackState.activeSessionId);
   const [loadingSessionIds, setLoadingSessionIds] = useState<string[]>([]);
   const [statusText, setStatusText] = useState('');
   const [statusType, setStatusType] = useState<'' | 'ok' | 'err' | 'warn'>('');
@@ -164,8 +157,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const [syncTombstones, setSyncTombstones] = useState<ChatSyncTombstone[]>([]);
   const [storageReady, setStorageReady] = useState(false);
   const [autoSyncRetryTick, setAutoSyncRetryTick] = useState(0);
-  const applyingSyncRef = useRef(false);
   const lastAutoSyncSignatureRef = useRef('');
+  const lastAutoSyncedRevisionRef = useRef(-1);
   const autoSyncFailureCountRef = useRef(0);
   const autoSyncRetryTimerRef = useRef<number | null>(null);
   const localMutationRevisionRef = useRef(0);
@@ -173,8 +166,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const loadingSessionIdsRef = useRef(loadingSessionIds);
   const sessionsRef = useRef(sessions);
   const storageLoadFailedRef = useRef(false);
-  const sessionTitleCacheRef = useRef(new Map<string, { key: string; title: string }>());
-
 
   useEffect(() => { activeSessionIdRef.current = activeSessionId; }, [activeSessionId]);
   useEffect(() => { loadingSessionIdsRef.current = loadingSessionIds; }, [loadingSessionIds]);
@@ -185,13 +176,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const timeoutId = window.setTimeout(async () => {
       try {
         const loaded = await loadChatState();
-        const tombstones = await loadSyncTombstones();
         if (cancelled) return;
         if (loaded.loadFailed) storageLoadFailedRef.current = true;
-        setInitialState(loaded);
         setSessions(loaded.sessions);
         setActiveSessionId(loaded.activeSessionId);
-        setSyncTombstones(tombstones);
+        setSyncTombstones(loaded.tombstones);
       } catch {
         // Keep the fallback session when IndexedDB is unavailable.
         storageLoadFailedRef.current = true;
@@ -246,17 +235,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // not bump updatedAt — the session would re-sort and re-push on sync.
       if (updated === session.messages) return session;
       const nextMessages = updated.slice(-CHAT_MESSAGES_MAX);
-      let title = session.title;
-      if (isAutoManagedSessionTitle(session)) {
-        const titleKey = sessionTitleCacheKey(nextMessages);
-        const cached = sessionTitleCacheRef.current.get(session.id);
-        if (cached && cached.key === titleKey) {
-          title = cached.title;
-        } else {
-          title = sessionTitleFromMessages(nextMessages, DEFAULT_CHAT_TITLE);
-          sessionTitleCacheRef.current.set(session.id, { key: titleKey, title });
-        }
-      }
+      const title = isAutoManagedSessionTitle(session)
+        ? sessionTitleFromMessages(nextMessages, DEFAULT_CHAT_TITLE)
+        : session.title;
       const syncDirty = session.syncDirty === true || title !== session.title;
 
       return {
@@ -301,6 +282,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const renameChatSession = useCallback((sessionId: string, title: string) => {
     const cleanTitle = normalizeSessionTitle(title, '');
     if (!cleanTitle) return;
+    clearLocalDataClearedMarker();
     markLocalMutation();
     setSessions((prev) => prev.map((session) => (
       session.id === sessionId
@@ -335,24 +317,28 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const deleteChatSession = useCallback((sessionId: string) => {
     if (isSessionLoading(sessionId)) return;
 
-    const index = sessions.findIndex((session) => session.id === sessionId);
-    if (index < 0) return;
+    const currentSessions = sessionsRef.current;
+    if (!currentSessions.some((session) => session.id === sessionId)) return;
     addSyncTombstones([{ type: 'session', id: sessionId, deletedAt: Date.now() }]);
-    sessionTitleCacheRef.current.delete(sessionId);
     setPromptDraft(sessionId, '');
-
-    const nextSessions = sessions.filter((session) => session.id !== sessionId);
     removeSessionPrompt(sessionId);
     markLocalMutation();
-    if (activeSessionId === sessionId) {
-      // Deleting the current session lands on a blank scratch session rather
-      // than jumping to the next card in the list.
-      let scratch = nextSessions.find(isScratchSession);
-      if (!scratch) {
-        scratch = createEmptySession();
-        nextSessions.unshift(scratch);
-      }
-      setSessions(nextSessions);
+
+    const deletingActive = activeSessionIdRef.current === sessionId;
+    if (deletingActive) {
+      // Compute the replacement scratch session OUTSIDE the updater so React
+      // concurrent batching / StrictMode double-invokes never leave
+      // activeSessionId pointing at the deleted session.
+      const remaining = currentSessions.filter((session) => session.id !== sessionId);
+      const existingScratch = remaining.find(isScratchSession);
+      const scratch = existingScratch ?? createEmptySession();
+      setSessions((prev) => {
+        const nextSessions = prev.filter((session) => session.id !== sessionId);
+        if (!nextSessions.some((session) => session.id === scratch.id)) {
+          nextSessions.unshift(scratch);
+        }
+        return nextSessions;
+      });
       setActiveSessionId(scratch.id);
       setStatusText('');
       setStatusType('');
@@ -360,8 +346,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       setDebugVisible(false);
       return;
     }
-    setSessions(nextSessions);
-  }, [sessions, activeSessionId, isSessionLoading, isScratchSession, addSyncTombstones, markLocalMutation, setPromptDraft]);
+
+    setSessions((prev) => prev.filter((session) => session.id !== sessionId));
+  }, [isSessionLoading, isScratchSession, addSyncTombstones, markLocalMutation, setPromptDraft]);
 
   const clearChatSession = useCallback((sessionId: string) => {
     if (isSessionLoading(sessionId)) return;
@@ -398,7 +385,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     activeSessionId,
     syncTombstones,
     localMutationRevisionRef,
-    applyingSyncRef,
     setSessions,
     setSyncTombstones,
     setActiveSessionId,
@@ -407,31 +393,37 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   });
 
 
-  const addUserMsg = useCallback((prompt: string, sessionId = activeSessionId, request?: ChatTurnSnapshot, serverRunId?: string) => {
+  // Read activeSessionIdRef.current as default sessionId so callback identities
+  // stay stable across session switches (preventing SSE stream teardown).
+  const addUserMsg = useCallback((prompt: string, sessionId?: string, request?: ChatTurnSnapshot, serverRunId?: string) => {
+    clearLocalDataClearedMarker();
+    const targetSessionId = sessionId || activeSessionIdRef.current;
     const message = createChatMessage({ role: 'user', prompt, images: [], text: '', code: '', extra: '', request, serverRunId });
-    updateSessionMessages(sessionId, (prev) => [
+    updateSessionMessages(targetSessionId, (prev) => [
       ...prev,
       message,
     ]);
     return message.id;
-  }, [activeSessionId, updateSessionMessages]);
+  }, [updateSessionMessages]);
 
-  const addBotMsg = useCallback((images: ImageHit[], code: string, extra: string, sessionId = activeSessionId, serverRunId?: string) => {
+  const addBotMsg = useCallback((images: ImageHit[], code: string, extra: string, sessionId?: string, serverRunId?: string) => {
+    const targetSessionId = sessionId || activeSessionIdRef.current;
     const message = createChatMessage({ role: 'bot', prompt: '', images, text: '', code, extra, serverRunId });
-    updateSessionMessages(sessionId, (prev) => [
+    updateSessionMessages(targetSessionId, (prev) => [
       ...prev,
       message,
     ]);
     return message.id;
-  }, [activeSessionId, updateSessionMessages]);
+  }, [updateSessionMessages]);
 
   const addTextBotMsg = useCallback((
     text: string,
     code: string,
-    sessionId = activeSessionId,
+    sessionId?: string,
     thinking?: string,
     thinkingDone?: boolean,
   ) => {
+    const targetSessionId = sessionId || activeSessionIdRef.current;
     const message = createChatMessage({
       role: 'bot',
       prompt: '',
@@ -442,12 +434,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       code,
       extra: '',
     });
-    updateSessionMessages(sessionId, (prev) => [
+    updateSessionMessages(targetSessionId, (prev) => [
       ...prev,
       message,
     ]);
     return message.id;
-  }, [activeSessionId, updateSessionMessages]);
+  }, [updateSessionMessages]);
 
   // Refs keep this callback stable — memoized bubbles must not see a new
   // deleteMessage identity on every streaming token or session switch.
@@ -455,7 +447,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const targetSessionId = sessionId || activeSessionIdRef.current;
     const session = sessionsRef.current.find((item) => item.id === targetSessionId);
     const target = session?.messages.find((message) => message.id === messageId);
-    if (target?.serverRunId && readPendingServerRuns().some((run) => run.id === target.serverRunId)) {
+    if (!target) return;
+    if (target.serverRunId && readPendingServerRuns().some((run) => run.id === target.serverRunId)) {
       if (!sessionId || targetSessionId === activeSessionIdRef.current) {
         setStatusText('任务进行中，无法删除');
         setStatusType('warn');
@@ -463,11 +456,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const now = Date.now();
+    addSyncTombstones([{ type: 'message', id: messageId, sessionId: targetSessionId, deletedAt: now }]);
     updateSessionMessages(targetSessionId, (prev) => {
       if (!prev.some((message) => message.id === messageId)) return prev;
-      // Tombstone from the same snapshot as the delete (see
-      // truncateChatAfterMessage); dedupe covers StrictMode double-invokes.
-      addSyncTombstones([{ type: 'message', id: messageId, sessionId: targetSessionId, deletedAt: now }]);
       return prev.filter((message) => message.id !== messageId);
     });
   }, [updateSessionMessages, addSyncTombstones]);
@@ -535,56 +526,61 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const updateUserMessage = useCallback((
     messageId: string,
     prompt: string,
-    sessionId = activeSessionId,
+    sessionId?: string,
     request?: ChatTurnSnapshot,
     options?: { markEdited?: boolean },
   ) => {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt) return;
-    updateSessionMessages(sessionId, (prev) => prev.map((message) => (
+    clearLocalDataClearedMarker();
+    const targetSessionId = sessionId || activeSessionIdRef.current;
+    const now = Date.now();
+    updateSessionMessages(targetSessionId, (prev) => prev.map((message) => (
       message.id === messageId && message.role === 'user'
         ? {
           ...message,
           prompt: cleanPrompt,
           request: request ?? message.request,
-          updatedAt: Date.now(),
-          editedAt: options?.markEdited ? Date.now() : message.editedAt,
+          updatedAt: now,
+          editedAt: options?.markEdited ? now : message.editedAt,
           syncDirty: true,
         }
         : message
     )));
-  }, [activeSessionId, updateSessionMessages]);
+  }, [updateSessionMessages]);
 
-  const truncateChatAfterMessage = useCallback((messageId: string, sessionId = activeSessionId) => {
+  const truncateChatAfterMessage = useCallback((messageId: string, sessionId?: string) => {
+    const targetSessionId = sessionId || activeSessionIdRef.current;
+    const session = sessionsRef.current.find((item) => item.id === targetSessionId);
+    const currentMessages = session?.messages || [];
+    const currentIndex = currentMessages.findIndex((message) => message.id === messageId);
+    if (currentIndex < 0 || currentIndex === currentMessages.length - 1) return;
     const now = Date.now();
-    updateSessionMessages(sessionId, (prev) => {
+    addSyncTombstones(currentMessages.slice(currentIndex + 1).map((message) => ({
+      type: 'message',
+      id: message.id,
+      sessionId: targetSessionId,
+      deletedAt: now,
+    })));
+    updateSessionMessages(targetSessionId, (prev) => {
       const index = prev.findIndex((message) => message.id === messageId);
-      if (index < 0) return prev;
-      // Tombstones derive from the same functional snapshot the truncation
-      // uses — reading the closure `sessions` here could race a concurrent
-      // upsert and silently drop messages without recording their deletes.
-      // addSyncTombstones dedupes, so a StrictMode double-invoke is harmless.
-      addSyncTombstones(prev.slice(index + 1).map((message) => ({
-        type: 'message',
-        id: message.id,
-        sessionId,
-        deletedAt: now,
-      })));
+      if (index < 0 || index === prev.length - 1) return prev;
       return prev.slice(0, index + 1);
     });
-  }, [activeSessionId, updateSessionMessages, addSyncTombstones]);
+  }, [updateSessionMessages, addSyncTombstones]);
 
   const replaceBotMessage = useCallback((
     messageId: string,
     message: Pick<ChatMessage, 'prompt' | 'images' | 'text' | 'code' | 'extra'> & Partial<Pick<ChatMessage, 'thinking' | 'thinkingDone' | 'serverRunId'>>,
-    sessionId = activeSessionId,
+    sessionId?: string,
   ) => {
-    updateSessionMessages(sessionId, (prev) => prev.map((current) => (
+    const targetSessionId = sessionId || activeSessionIdRef.current;
+    updateSessionMessages(targetSessionId, (prev) => prev.map((current) => (
       current.id === messageId && current.role === 'bot'
         ? { ...current, ...message, role: 'bot', updatedAt: Date.now(), syncDirty: true }
         : current
     )));
-  }, [activeSessionId, updateSessionMessages]);
+  }, [updateSessionMessages]);
 
   const setLoading = useCallback((value: boolean, sessionId?: string) => {
     if (!value && !sessionId) {
@@ -592,14 +588,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const targetSessionId = sessionId || activeSessionId;
+    const targetSessionId = sessionId || activeSessionIdRef.current;
     setLoadingSessionIds((current) => {
       if (value) {
         return current.includes(targetSessionId) ? current : [...current, targetSessionId];
       }
       return current.filter((id) => id !== targetSessionId);
     });
-  }, [activeSessionId]);
+  }, []);
 
   const setStatus = useCallback((text: string, type: '' | 'ok' | 'err' | 'warn' = '') => {
     setStatusText(text);
@@ -675,19 +671,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       .catch(() => { /* ignore */ });
   }, [syncTombstones, storageReady]);
 
+  const hasActiveRuns = loadingSessionIds.length > 0;
   useEffect(() => {
-    if (!storageReady) return;
-    if (applyingSyncRef.current) return;
-    // While runs are in flight every state change would re-arm the debounce
-    // and POST mid-run snapshots; a completion mutation re-triggers this
-    // effect naturally once loading clears.
-    if (loadingSessionIdsRef.current.length > 0) return;
+    if (!storageReady || hasActiveRuns || isLocalDataCleared()) return;
+    if (localMutationRevisionRef.current === lastAutoSyncedRevisionRef.current && autoSyncRetryTick === 0) return;
     const auth = readSessionSyncAuth();
     if (!auth) return;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (loadingSessionIdsRef.current.length > 0) return;
+      if (cancelled || loadingSessionIdsRef.current.length > 0 || isLocalDataCleared()) return;
       void (async () => {
         const snapshot = await getSyncSnapshot();
+        if (cancelled || isLocalDataCleared()) return;
         const signature = JSON.stringify({
           activeSessionId: snapshot.activeSessionId,
           sessions: snapshot.sessions.map((session) => ({
@@ -700,18 +695,32 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           })),
           tombstones: snapshot.tombstones,
         });
-        if (signature === lastAutoSyncSignatureRef.current) return;
+        if (signature === lastAutoSyncSignatureRef.current && autoSyncFailureCountRef.current === 0) return;
+        const revisionAtStart = localMutationRevisionRef.current;
         try {
           const result = await syncChatHistory(auth, { silent: true });
+          if (cancelled || isLocalDataCleared()) return;
           if (result.applied) {
             autoSyncFailureCountRef.current = 0;
-            lastAutoSyncSignatureRef.current = signature;
-            persistSessionSyncAuth(auth, result.updatedAt);
+            lastAutoSyncedRevisionRef.current = revisionAtStart;
+            if (!result.truncated) {
+              lastAutoSyncSignatureRef.current = signature;
+              setAutoSyncRetryTick(0);
+            }
+            // Re-verify the user did not log out or switch accounts while the
+            // silent sync request was in flight before updating sessionStorage.
+            const currentAuth = readSessionSyncAuth();
+            if (currentAuth && currentAuth.username === auth.username && currentAuth.secret === auth.secret) {
+              persistSessionSyncAuth(currentAuth, result.updatedAt);
+            }
+            if (result.truncated && loadingSessionIdsRef.current.length === 0) {
+              setAutoSyncRetryTick((value) => value + 1);
+            }
           } else if (loadingSessionIdsRef.current.length === 0) {
-            // run 进行中不重试：run 结束后的 localMutation 会让 signature 变化并自然触发下一次同步
             setAutoSyncRetryTick((value) => value + 1);
           }
         } catch {
+          if (cancelled) return;
           autoSyncFailureCountRef.current += 1;
           if (autoSyncRetryTimerRef.current) window.clearTimeout(autoSyncRetryTimerRef.current);
           autoSyncRetryTimerRef.current = window.setTimeout(() => {
@@ -722,13 +731,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       })();
     }, 1500);
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
       if (autoSyncRetryTimerRef.current) {
         window.clearTimeout(autoSyncRetryTimerRef.current);
         autoSyncRetryTimerRef.current = null;
       }
     };
-  }, [sessions, activeSessionId, syncTombstones, autoSyncRetryTick, getSyncSnapshot, syncChatHistory, storageReady]);
+  }, [sessions, activeSessionId, syncTombstones, hasActiveRuns, autoSyncRetryTick, getSyncSnapshot, syncChatHistory, storageReady]);
 
   const clearCurrentChat = useCallback(() => {
     clearChatSession(activeSessionId);

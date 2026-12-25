@@ -39,14 +39,23 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
   // Drafts live in ChatContext so they survive tab switches / remounts.
   const { activeSessionId, promptDrafts, setPromptDraft } = useChat();
   const { images, hasImages, selectedIndices, addFiles, pendingCount } = useImages();
-  const [customSize, setCustomSize] = useState(false);
-  const [sizeInvalid, setSizeInvalid] = useState(false);
+  // Track custom-size mode anchored to the config.size that opened it: if
+  // Settings switches config.size to another preset, baseSize mismatches and
+  // custom mode clears automatically without a setState-in-effect pass.
+  const [customSizeState, setCustomSizeState] = useState<{ baseSize: string; draft: string; invalid: boolean } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const submitLockRef = useRef(false);
   const prompt = promptDrafts[activeSessionId] ?? '';
   const promptDraftsRef = useRef(promptDrafts);
   useEffect(() => { promptDraftsRef.current = promptDrafts; }, [promptDrafts]);
-  const setPrompt = (nextPrompt: string) => setPromptDraft(activeSessionId, nextPrompt);
+  const setPrompt = (nextPrompt: string) => {
+    setPromptDraft(activeSessionId, nextPrompt);
+    // Clearing a draft removes the session key from promptDrafts — delete the
+    // stored copy immediately so Backspace-to-empty never resurrects on reload.
+    if (!nextPrompt && options.persistPrompt && !isLocalDataCleared()) {
+      try { localStorage.removeItem(chatSessionPromptStorageKey(activeSessionId)); } catch { /* ignore */ }
+    }
+  };
 
   useEffect(() => {
     if (!options.persistPrompt) return;
@@ -58,9 +67,9 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
     return () => window.clearTimeout(timeoutId);
   }, [activeSessionId, options.persistPrompt, setPromptDraft]);
 
-  // Auto-save prompt while typing (debounced, only if persistPrompt enabled)
+  // Auto-save non-empty prompt while typing (debounced, only if persistPrompt enabled).
   useEffect(() => {
-    if (!options.persistPrompt || isLocalDataCleared()) return;
+    if (!options.persistPrompt || isLocalDataCleared() || !prompt) return;
     const timer = setTimeout(() => {
       if (isLocalDataCleared()) return;
       try { localStorage.setItem(chatSessionPromptStorageKey(activeSessionId), prompt); } catch { /* ignore */ }
@@ -102,8 +111,8 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
       e.preventDefault();
       send();
     } else if (e.key === 'Enter' && !e.shiftKey && !e.repeat) {
-      if (sendBlocked || submitLockRef.current) return;
       e.preventDefault();
+      if (sendBlocked || submitLockRef.current) return;
       send();
     }
   };
@@ -118,6 +127,10 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
     claude: t('claudeCompat'),
   });
   const sizeIsPreset = SIZE_PRESETS.some(s => s.value === config.size);
+  const customActive = customSizeState !== null && customSizeState.baseSize === config.size;
+  const showCustomSizeInput = customActive || !sizeIsPreset;
+  const customSizeValue = customActive ? customSizeState.draft : (sizeIsPreset ? '' : config.size);
+  const sizeInvalid = customActive ? customSizeState.invalid : false;
   const activeImages = selectedIndices.size > 0
     ? images.filter((_, i) => selectedIndices.has(i))
     : [];
@@ -203,25 +216,54 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
                 />
                 <MenuSelect
                   ariaLabel={t('imageSize')}
-                  value={(customSize || !sizeIsPreset) ? '__custom__' : config.size}
+                  value={showCustomSizeInput ? '__custom__' : config.size}
                   groups={sizeGroups}
                   onSelect={(v) => {
-                    if (v === '__custom__') setCustomSize(true);
-                    else { setCustomSize(false); setSizeInvalid(false); updateConfig('size', v); }
+                    if (v === '__custom__') {
+                      const initial = CUSTOM_SIZE_PATTERN.test(config.size) ? config.size : '';
+                      setCustomSizeState({ baseSize: config.size, draft: initial, invalid: false });
+                    } else {
+                      setCustomSizeState(null);
+                      updateConfig('size', v);
+                    }
                   }}
                   openUp
                   className="min-w-[calc(50%-4px)] flex-1 sm:min-w-120"
                 />
-                {(customSize || !sizeIsPreset) && (
+                {showCustomSizeInput && (
                   // Wrap in a MenuSelect-shaped flex item so the input sizes
                   // exactly like the selects beside it (bare inputs grow wider).
                   <div className="relative min-w-[calc(50%-4px)] flex-1 sm:min-w-120">
                     <input
                       type="text"
-                      value={config.size}
-                      onChange={e=>{updateConfig('size',e.target.value);setSizeInvalid(false)}}
-                      onBlur={e=>setSizeInvalid(!CUSTOM_SIZE_PATTERN.test(e.target.value.trim()))}
-                      onKeyDown={e=>{if(e.nativeEvent.isComposing)return;if(e.key==='Enter'){e.preventDefault();setSizeInvalid(!CUSTOM_SIZE_PATTERN.test(e.currentTarget.value.trim()));e.currentTarget.blur()}}}
+                      value={customSizeValue}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const trimmed = raw.trim();
+                        const valid = CUSTOM_SIZE_PATTERN.test(trimmed);
+                        const nextBase = valid ? trimmed : config.size;
+                        setCustomSizeState({ baseSize: nextBase, draft: raw, invalid: false });
+                        if (valid) updateConfig('size', trimmed);
+                      }}
+                      onBlur={(e) => {
+                        const raw = e.target.value;
+                        const trimmed = raw.trim();
+                        const valid = CUSTOM_SIZE_PATTERN.test(trimmed);
+                        setCustomSizeState({ baseSize: valid ? trimmed : config.size, draft: raw, invalid: !valid });
+                        if (valid) updateConfig('size', trimmed);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const raw = e.currentTarget.value;
+                          const trimmed = raw.trim();
+                          const valid = CUSTOM_SIZE_PATTERN.test(trimmed);
+                          setCustomSizeState({ baseSize: valid ? trimmed : config.size, draft: raw, invalid: !valid });
+                          if (valid) updateConfig('size', trimmed);
+                          e.currentTarget.blur();
+                        }
+                      }}
                       placeholder="WxH"
                       aria-label={t('customSizeAria')}
                       title={sizeInvalid ? t('sizeFormatHint') : undefined}
@@ -281,7 +323,7 @@ export default function ChatInput({ onSend, isLoading, onCancel }: ChatInputProp
           {busy && onCancel ? (
             <button onClick={onCancel} className="flex flex-1 cursor-pointer items-center justify-center bg-error font-semibold text-black hover:bg-transparent hover:text-error ring-1 ring-transparent hover:ring-error" aria-label={t('stop')}><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" className="size-12" aria-hidden="true"><rect width="12" height="12" fill="currentColor" /></svg></button>
           ) : (
-            <button onClick={send} disabled={busy||!prompt.trim()} className="flex flex-1 cursor-pointer items-center justify-center bg-theme-fg font-semibold text-theme-bg ring-1 ring-theme-fg/30 hover:bg-transparent hover:text-theme-fg hover:ring-theme-fg disabled:cursor-not-allowed disabled:opacity-40" aria-label={t('send')}>{busy?<span className="animate-pulse motion-reduce:animate-none">...</span>:'>'}</button>
+            <button onClick={send} disabled={sendBlocked||!prompt.trim()} className="flex flex-1 cursor-pointer items-center justify-center bg-theme-fg font-semibold text-theme-bg ring-1 ring-theme-fg/30 hover:bg-transparent hover:text-theme-fg hover:ring-theme-fg disabled:cursor-not-allowed disabled:opacity-40" aria-label={t('send')}>{busy?<span className="animate-pulse motion-reduce:animate-none">...</span>:'>'}</button>
           )}
         </div>
         <input ref={fileInputRef} type="file" accept="image/*" multiple className="hidden" onChange={e=>{if(e.target.files?.length){addFiles(e.target.files).catch(()=>{});e.target.value=''}}} />

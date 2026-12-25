@@ -40,6 +40,7 @@ export default function ChatArea({ onRegenerateMessage, onEditMessage, pendingMe
   const isActiveSessionLoading = isLoading;
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
 
   const handleScroll = useCallback(() => {
@@ -126,17 +127,17 @@ export default function ChatArea({ onRegenerateMessage, onEditMessage, pendingMe
   }, [messages, isActiveSessionLoading]);
 
   // Images have no reserved height — they expand the content column as they
-  // finish loading, after the session-switch scroll has already run. Keep the
-  // view pinned to the bottom while near-bottom (scrolling up releases it).
+  // finish loading, after the session-switch scroll has already run. Observe
+  // the actual message column (not scrollRef.firstElementChild which is sr-only).
   useEffect(() => {
-    const content = scrollRef.current?.firstElementChild;
+    const content = contentRef.current;
     if (!content) return;
     const observer = new ResizeObserver(() => {
       if (isNearBottomRef.current) bottomRef.current?.scrollIntoView({ behavior: 'auto' });
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [activeSessionId, messages.length]);
+  }, [activeSessionId, messages.length, isActiveSessionLoading]);
 
   if (messages.length === 0 && !isActiveSessionLoading) {
     return (
@@ -168,7 +169,7 @@ export default function ChatArea({ onRegenerateMessage, onEditMessage, pendingMe
       <span className="sr-only" role="status">
         {isActiveSessionLoading ? t('generating') : messages.at(-1)?.extra === 'error' ? t('lastGenFailed') : ''}
       </span>
-      <div className={`${CHAT_CONTENT_CLASS} flex flex-col`}>
+      <div ref={contentRef} className={`${CHAT_CONTENT_CLASS} flex flex-col`}>
         {messages.map((msg, i) => {
           const isRegeneratingMessage = msg.id === pendingMessageId;
           const isServerRunPending = !!msg.serverRunId && isPendingBotMessage(msg);

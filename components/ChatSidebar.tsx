@@ -122,6 +122,7 @@ export default function ChatSidebar({
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressPosRef = useRef({ x: 0, y: 0 });
   const suppressRowClickRef = useRef(false);
+  const resizeDragCleanupRef = useRef<(() => void) | null>(null);
 
   const cancelLongPress = useCallback(() => {
     if (longPressTimerRef.current) {
@@ -130,7 +131,10 @@ export default function ChatSidebar({
     }
   }, []);
 
-  useEffect(() => cancelLongPress, [cancelLongPress]);
+  useEffect(() => () => {
+    cancelLongPress();
+    resizeDragCleanupRef.current?.();
+  }, [cancelLongPress]);
 
   const openMenuAt = useCallback((sessionId: string, x: number, y: number) => {
     const left = Math.min(Math.max(x, 8), Math.max(8, window.innerWidth - MENU_WIDTH - 8));
@@ -140,15 +144,21 @@ export default function ChatSidebar({
     setConfirmDeleteSessionId(null);
   }, []);
 
-  const closeTools = useCallback(() => {
+  const closeTools = useCallback((refocusTrigger = false) => {
     setMenuState(null);
     setRenamingSessionId(null);
     setConfirmClearSessionId(null);
     setConfirmDeleteSessionId(null);
+    if (refocusTrigger) {
+      const trigger = menuTriggerRef.current;
+      if (trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
+    } else {
+      menuTriggerRef.current = null;
+    }
   }, []);
 
   const closeSidebar = useCallback(() => {
-    closeTools();
+    closeTools(false);
     onClose();
   }, [closeTools, onClose]);
 
@@ -165,9 +175,10 @@ export default function ChatSidebar({
           }
         : { menu: false, panel: false, rename: false };
       // Presses on the menu itself keep it open; anywhere else dismisses it —
-      // including blank space inside the panel. The rename editor survives
-      // presses inside the panel but still closes on outside presses.
+      // including blank space inside the panel. Never steal focus from the
+      // user's outside click target (e.g. clicking straight into ChatInput).
       if (inside.menu || inside.rename) return;
+      menuTriggerRef.current = null;
       setMenuState(null);
       setConfirmClearSessionId(null);
       setConfirmDeleteSessionId(null);
@@ -178,18 +189,18 @@ export default function ChatSidebar({
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [closeTools, menuState, renamingSessionId]);
+  }, [menuState, renamingSessionId]);
 
   // Escape for open menus / rename flows through the modal stack so only the
-  // topmost layer responds.
+  // topmost layer responds, returning focus to the trigger row.
   useEffect(() => {
     if (!menuState && !renamingSessionId) return;
-    return registerModalLayer('chat-sidebar-tools', closeTools);
+    return registerModalLayer('chat-sidebar-tools', () => closeTools(true));
   }, [closeTools, menuState, renamingSessionId]);
 
   useEffect(() => {
     if (!menuState) return;
-    const handleViewportChange = () => closeTools();
+    const handleViewportChange = () => closeTools(false);
 
     window.addEventListener('resize', handleViewportChange);
     document.addEventListener('scroll', handleViewportChange, true);
@@ -200,32 +211,29 @@ export default function ChatSidebar({
   }, [closeTools, menuState]);
 
   // Menu focus lifecycle: opening hands focus to the first item; closing
-  // returns it to the kebab that opened the menu — unless a rename input or
-  // the drawer teardown is about to claim it.
+  // refocuses only through closeTools(true) so outside clicks keep their focus.
   useEffect(() => {
     if (menuState) {
       menuRef.current
         ?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')
         ?.focus();
-      return;
     }
-    if (!renamingSessionId) menuTriggerRef.current?.focus();
-  }, [menuState, renamingSessionId]);
+  }, [menuState]);
 
   const handleNewSession = () => {
-    closeTools();
+    closeTools(false);
     createChatSession();
     onClose();
   };
 
   const handleSwitchSession = (sessionId: string) => {
-    closeTools();
+    closeTools(false);
     switchChatSession(sessionId);
     onClose();
   };
 
   const startRename = (session: ChatSession) => {
-    setRenameDraft(session.title);
+    setRenameDraft(sessionTitleText(session.title, t));
     setRenamingSessionId(session.id);
     setMenuState(null);
     setConfirmClearSessionId(null);
@@ -321,16 +329,28 @@ export default function ChatSidebar({
                       onContextMenu={(event) => {
                         event.preventDefault();
                         cancelLongPress();
-                        // Only a touch long-press is followed by a click event
-                        // that must be swallowed; a mouse right-click is not —
-                        // arming the flag here would eat the next left click.
-                        // (strict === 'touch': engines where contextmenu is a
-                        // plain MouseEvent report pointerType as undefined.)
                         if ((event.nativeEvent as PointerEvent).pointerType === 'touch') {
                           suppressRowClickRef.current = true;
                         }
-                        menuTriggerRef.current = event.currentTarget;
-                        openMenuAt(session.id, event.clientX, event.clientY);
+                        const trigger = event.currentTarget;
+                        menuTriggerRef.current = trigger;
+                        // Keyboard-triggered contextmenu reports (0, 0) — anchor to the row rect.
+                        const useRect = event.clientX === 0 && event.clientY === 0;
+                        const rect = useRect ? trigger.getBoundingClientRect() : null;
+                        openMenuAt(
+                          session.id,
+                          rect ? rect.left + 12 : event.clientX,
+                          rect ? rect.bottom - 4 : event.clientY,
+                        );
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                          event.preventDefault();
+                          const trigger = event.currentTarget;
+                          menuTriggerRef.current = trigger;
+                          const rect = trigger.getBoundingClientRect();
+                          openMenuAt(session.id, rect.left + 12, rect.bottom - 4);
+                        }
                       }}
                       onPointerDown={(event) => {
                         // A fresh tap disarms the suppress flag — if the
@@ -340,12 +360,14 @@ export default function ChatSidebar({
                         suppressRowClickRef.current = false;
                         if (event.pointerType === 'mouse') return;
                         const { clientX, clientY } = event;
+                        // Capture currentTarget synchronously before setTimeout.
+                        const trigger = event.currentTarget;
                         cancelLongPress();
                         longPressPosRef.current = { x: clientX, y: clientY };
                         longPressTimerRef.current = setTimeout(() => {
                           longPressTimerRef.current = null;
                           suppressRowClickRef.current = true;
-                          menuTriggerRef.current = event.currentTarget;
+                          menuTriggerRef.current = trigger;
                           openMenuAt(session.id, clientX, clientY);
                         }, LONG_PRESS_MS);
                       }}
@@ -440,7 +462,7 @@ export default function ChatSidebar({
             items[items.length - 1].focus();
           } else if (event.key === 'Tab') {
             event.preventDefault();
-            closeTools();
+            closeTools(true);
           }
         }}
       >
@@ -468,7 +490,7 @@ export default function ChatSidebar({
                 onClick={() => {
                   if (confirmClearSessionId === session.id) {
                     clearChatSession(session.id);
-                    closeTools();
+                    closeTools(true);
                   } else {
                     setConfirmClearSessionId(session.id);
                     setConfirmDeleteSessionId(null);
@@ -485,7 +507,7 @@ export default function ChatSidebar({
                 onClick={() => {
                   if (confirmDeleteSessionId === session.id) {
                     deleteChatSession(session.id);
-                    closeTools();
+                    closeTools(false);
                   } else {
                     setConfirmDeleteSessionId(session.id);
                     setConfirmClearSessionId(null);
@@ -540,10 +562,14 @@ export default function ChatSidebar({
             className="group relative flex h-full w-12 shrink-0 cursor-col-resize touch-none items-center justify-center px-5 outline-none"
             onPointerDown={(event) => {
               if (event.button !== 0) return;
-              event.currentTarget.setPointerCapture(event.pointerId);
+              event.preventDefault();
+              resizeDragCleanupRef.current?.();
+              try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+              const pointerId = event.pointerId;
               const startX = event.clientX;
               const base = sidebarWidth;
               const onMove = (moveEvent: PointerEvent) => {
+                if (moveEvent.pointerId !== pointerId) return;
                 setSidebarWidth(
                   Math.min(
                     SIDEBAR_MAX_W,
@@ -551,11 +577,19 @@ export default function ChatSidebar({
                   ),
                 );
               };
-              const onEnd = () => {
+              const cleanup = () => {
                 window.removeEventListener('pointermove', onMove);
                 window.removeEventListener('pointerup', onEnd);
                 window.removeEventListener('pointercancel', onEnd);
+                if (resizeDragCleanupRef.current === cleanup) {
+                  resizeDragCleanupRef.current = null;
+                }
               };
+              const onEnd = (endEvent: PointerEvent) => {
+                if (endEvent.pointerId !== pointerId) return;
+                cleanup();
+              };
+              resizeDragCleanupRef.current = cleanup;
               window.addEventListener('pointermove', onMove);
               window.addEventListener('pointerup', onEnd);
               window.addEventListener('pointercancel', onEnd);

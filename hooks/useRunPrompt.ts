@@ -176,9 +176,14 @@ export function useRunPrompt() {
 
   const sessionsRef = useRef(sessions);
   const activeSessionIdRef = useRef(activeSessionId);
-  const inFlightRef = useRef(false);
-  const cancelRequestedRef = useRef(false);
-  const preSubmitControllerRef = useRef<AbortController | null>(null);
+  // Per-session pre-submit state: tracks reference conversion and submit POST
+  // before a run is registered, so switching sessions never corrupts loading
+  // or cancels the wrong session.
+  const preSubmitRef = useRef<{
+    sessionId: string;
+    controller: AbortController;
+    cancelRequested: boolean;
+  } | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollPendingRunsRef = useRef<() => Promise<void>>(async () => undefined);
   const activeRunIdsRef = useRef<Set<string>>(new Set());
@@ -190,8 +195,9 @@ export function useRunPrompt() {
   const ownedRunsRef = useRef<Map<string, PendingServerRunRef>>(new Map());
   // Runs the batch query reported missing — don't open a doomed SSE for them.
   const missingRunIdsRef = useRef<Set<string>>(new Set());
-  // Last applied updatedAt per run — a stale record must not clobber a newer one.
-  const lastAppliedRunStampRef = useRef<Map<string, number>>(new Map());
+  // Last applied updatedAt + terminal latch per run — a stale or duplicate
+  // delivery must never clobber a newer state or resurrect a deleted turn.
+  const lastAppliedRunStampRef = useRef<Map<string, { stamp: number; terminal: boolean }>>(new Map());
   const pendingRegenerateMessageIdRef = useRef<string | null>(null);
   // Streaming events are cumulative snapshots — coalesce bursts and apply only
   // the latest record per run so each SSE chunk doesn't re-render the chat.
@@ -286,12 +292,28 @@ export function useRunPrompt() {
   }, []);
 
   const applyRunToChat = useCallback((run: ServerRunPublicRecord) => {
+    const existingOwned = ownedRunsRef.current.get(run.id);
+    // Already-applied terminal run kept solely to pick up a late generatedTitle
+    // patch: never re-upsert messages, bump updatedAt, overwrite status/debug,
+    // or refresh keepUntil (which would otherwise poll forever every 2s).
+    if (existingOwned?.titleOnly) {
+      if (run.result?.generatedTitle) {
+        setGeneratedSessionTitle(run.sessionId, run.result.generatedTitle);
+        ownedRunsRef.current.delete(run.id);
+      }
+      return;
+    }
+
     const lastApplied = lastAppliedRunStampRef.current.get(run.id);
-    // <= dedupes same-stamp re-deliveries, but terminal records always land:
-    // a canceled record may share the millisecond of a just-applied running
-    // snapshot and skipping it would strand a generating bubble.
-    if (lastApplied !== undefined && run.updatedAt <= lastApplied && isRunningServerRun(run)) return;
-    lastAppliedRunStampRef.current.set(run.id, run.updatedAt);
+    const running = isRunningServerRun(run);
+    // Once a terminal record for this run has landed, never re-apply duplicate
+    // terminal snapshots (e.g. an in-flight poll resolving right after SSE
+    // completion would otherwise resurrect a deleted or regenerated turn).
+    if (lastApplied?.terminal) return;
+    // <= dedupes same-stamp running re-deliveries, while terminal records
+    // sharing the same ms as a running snapshot still land.
+    if (lastApplied !== undefined && run.updatedAt <= lastApplied.stamp && running) return;
+    lastAppliedRunStampRef.current.set(run.id, { stamp: run.updatedAt, terminal: !running });
     // Stale-application protection only matters while a run could still
     // deliver — bound the map by dropping stamps for untracked runs.
     if (lastAppliedRunStampRef.current.size > 1000) {
@@ -303,7 +325,6 @@ export function useRunPrompt() {
       }
     }
 
-    const running = isRunningServerRun(run);
     if (!sessionsRef.current.some((session) => session.id === run.sessionId)) {
       // The session no longer exists locally (deleted, or wiped by clearAll)
       // — drop tracking instead of resurrecting a zombie session. The fresh
@@ -344,16 +365,22 @@ export function useRunPrompt() {
     activeRunIdsRef.current.delete(run.id);
     // A completed run may still get its generatedTitle patched in moments
     // after the terminal write (title gen runs post-persist, and the SSE
-    // stream already closed on 'completed'). Keep a bounded titleOnly ref so
-    // the poll picks the patch up instead of losing the title until reload.
-    if (run.status === 'completed' && !run.result?.generatedTitle) {
-      const existing = ownedRunsRef.current.get(run.id)
+    // stream already closed on 'completed'). Keep a bounded titleOnly ref ONLY
+    // when the session title is still auto-managed (never on manual/already-
+    // titled sessions) so the poll stops cleanly once keepUntil expires.
+    const targetSession = sessionsRef.current.find((session) => session.id === run.sessionId);
+    const expectsTitlePatch = run.status === 'completed'
+      && !run.result?.generatedTitle
+      && targetSession?.titleSource !== 'manual'
+      && targetSession?.titleSource !== 'generated';
+    if (expectsTitlePatch) {
+      const existing = existingOwned
         ?? readPendingServerRuns().find((item) => item.id === run.id);
       if (existing) {
         ownedRunsRef.current.set(run.id, {
           ...existing,
           titleOnly: true,
-          keepUntil: Date.now() + RUN_TITLE_WATCH_MS,
+          keepUntil: existing.keepUntil ?? (Date.now() + RUN_TITLE_WATCH_MS),
           missingSince: undefined,
         });
       }
@@ -458,6 +485,14 @@ export function useRunPrompt() {
   }, [closeRunEvents, replaceBotMessage, setLoading]);
 
   const pollPendingRuns = useCallback(async () => {
+    // Prune expired titleOnly watches upfront so a network/5xx outage never
+    // traps the client in an indefinite 4s retry loop for dead watches.
+    const now = Date.now();
+    for (const [id, owned] of ownedRunsRef.current) {
+      if (owned.titleOnly && owned.keepUntil !== undefined && now > owned.keepUntil) {
+        ownedRunsRef.current.delete(id);
+      }
+    }
     const pending = readPendingServerRuns();
     // Owned runs must be queried even when another tab clobbered the shared
     // pending list — otherwise a still-running owned run turns invisible
@@ -482,9 +517,9 @@ export function useRunPrompt() {
       closeAllRunEvents();
       setLoading(false);
       // A pre-submit run (reference conversion / POST in flight) registered
-      // no pending entry yet — keep its spinner and cancel affordance.
-      if (inFlightRef.current && activeSessionIdRef.current) {
-        setLoading(true, activeSessionIdRef.current);
+      // no pending entry yet — keep its OWN session's spinner and cancel affordance.
+      if (preSubmitRef.current?.sessionId) {
+        setLoading(true, preSubmitRef.current.sessionId);
       }
       return;
     }
@@ -575,7 +610,7 @@ export function useRunPrompt() {
   }, [pollPendingRuns]);
 
   useEffect(() => {
-    const initialPollId = setTimeout(() => { void pollPendingRuns(); }, 0);
+    const initialPollId = setTimeout(() => { void pollPendingRunsRef.current(); }, 0);
     return () => {
       clearTimeout(initialPollId);
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
@@ -588,14 +623,18 @@ export function useRunPrompt() {
       }
       closeAllRunEvents();
     };
-  }, [closeAllRunEvents, flushQueuedRuns, pollPendingRuns]);
+  }, [closeAllRunEvents, flushQueuedRuns]);
 
   useEffect(() => () => {
-    preSubmitControllerRef.current?.abort();
-    preSubmitControllerRef.current = null;
+    preSubmitRef.current?.controller.abort();
+    preSubmitRef.current = null;
   }, []);
 
-  const submitServerRun = useCallback(async (payload: ServerRunCreatePayload, signal?: AbortSignal) => {
+  const submitServerRun = useCallback(async (
+    payload: ServerRunCreatePayload,
+    signal?: AbortSignal,
+    onRegistered?: () => void,
+  ) => {
     // Aborted before the fetch means provably undelivered — registering the
     // pending ref here would leave a phantom that reconciles into a false
     // '提交失败' error ~30s later.
@@ -609,6 +648,7 @@ export function useRunPrompt() {
       createdAt: Date.now(),
     };
     addPendingServerRun(pendingRef);
+    onRegistered?.();
     ownedRunsRef.current.set(payload.id, pendingRef);
     activeRunIdsRef.current.add(payload.id);
     setLoading(true, payload.sessionId);
@@ -659,11 +699,12 @@ export function useRunPrompt() {
     runOptions: PromptRunOptions = {},
   ) => {
     const cleanPrompt = prompt.trim();
-    if (!cleanPrompt || isLoading || inFlightRef.current) return false;
-    inFlightRef.current = true;
-    cancelRequestedRef.current = false;
+    if (!cleanPrompt || isLoading || preSubmitRef.current) return false;
 
     const sessionId = activeSessionId;
+    const requestController = new AbortController();
+    const preSubmit = { sessionId, controller: requestController, cancelRequested: false };
+    preSubmitRef.current = preSubmit;
     // Busy immediately — reference-image conversion below can take seconds,
     // and the window before submitServerRun otherwise shows no spinner and
     // no cancel affordance.
@@ -679,16 +720,13 @@ export function useRunPrompt() {
       : undefined;
     let submittedBotMessageId = targetBotMessageId || '';
     let userMessageCreated = false;
-    // Set right before submitServerRun: an abort/failure before this point
-    // means the run provably never reached the server — safe to restore the
-    // previous regenerate answer instead of painting an error stub.
+    // Set once submitServerRun registers the pending run: an abort/failure
+    // before this point means the run provably never reached the server.
     let submitStarted = false;
     let normalizedRequest: ChatTurnSnapshot | undefined;
 
     const runId = createServerRunId();
     const accessToken = createServerRunAccessToken();
-    const requestController = new AbortController();
-    preSubmitControllerRef.current = requestController;
 
     try {
       if (modelGateEnabled && !modelGateUnlocked) {
@@ -755,6 +793,13 @@ export function useRunPrompt() {
         streaming: shouldStream,
       };
 
+      // Abort check before mutating chat messages or clearing images — a cancel
+      // landing right as reference conversion finishes must not truncate history
+      // or wipe the regenerate bubble.
+      if (requestController.signal.aborted || preSubmit.cancelRequested) {
+        throw new Error(USER_ABORT_SENTINEL);
+      }
+
       let userMessageId = existingUserMessageId || '';
       let botMessageId = targetBotMessageId || '';
 
@@ -798,7 +843,6 @@ export function useRunPrompt() {
 
       if (!isSnapshotRun && options.clearOnSubmit) clearImages();
 
-      submitStarted = true;
       await submitServerRun({
         id: runId,
         accessToken,
@@ -814,8 +858,8 @@ export function useRunPrompt() {
         // bloating the submit body toward the 32MB cap for nothing.
         historyMessages: sessionMessages.map(({ prompt, text, role, extra }) => ({ prompt, text, role, extra })),
         lang: currentLang(),
-      }, requestController.signal);
-      if (cancelRequestedRef.current) {
+      }, requestController.signal, () => { submitStarted = true; });
+      if (preSubmit.cancelRequested) {
         // The cancel landed while the POST was in flight and could not abort
         // it — the run is live server-side now, so issue the DELETE here.
         void cancelServerRun({
@@ -829,16 +873,16 @@ export function useRunPrompt() {
       }
       return true;
     } catch (error) {
-      const aborted = cancelRequestedRef.current || (error as Error).message === USER_ABORT_SENTINEL;
+      const aborted = preSubmit.cancelRequested || (error as Error).message === USER_ABORT_SENTINEL;
       // A signal-driven abort/timeout (AbortError/TimeoutError DOMException)
       // leaves the POST possibly delivered; a TypeError only counts when it
       // looks like a fetch network failure — an unrelated code bug must not
       // keep the pending record alive for the 30s reconcile window.
-      // 保留 pending 记录交给轮询对账（未落库的 run 由 missingSince 超时兜底清理）。
+      // Only keep pending if submitServerRun actually registered the run.
       const submitAborted = (error as Error).name === 'AbortError' || (error as Error).name === 'TimeoutError';
       const networkFailure = error instanceof TypeError
         && /fetch|network|load failed|failed to fetch/i.test((error as Error).message || '');
-      const keepPending = aborted || submitAborted || networkFailure;
+      const keepPending = submitStarted && (aborted || submitAborted || networkFailure);
       const message = aborted
         ? '已取消'
         : submitAborted
@@ -908,9 +952,8 @@ export function useRunPrompt() {
       }
       return false;
     } finally {
-      inFlightRef.current = false;
-      if (preSubmitControllerRef.current === requestController) {
-        preSubmitControllerRef.current = null;
+      if (preSubmitRef.current === preSubmit) {
+        preSubmitRef.current = null;
       }
     }
   }, [
@@ -937,13 +980,12 @@ export function useRunPrompt() {
   ]);
 
   const handleCancel = useCallback(() => {
-    const preSubmit = preSubmitControllerRef.current;
-    if (preSubmit) {
-      cancelRequestedRef.current = true;
-      preSubmitControllerRef.current = null;
-      preSubmit.abort();
-    }
     const sessionId = activeSessionId;
+    const preSubmit = preSubmitRef.current;
+    if (preSubmit && preSubmit.sessionId === sessionId) {
+      preSubmit.cancelRequested = true;
+      preSubmit.controller.abort();
+    }
     const pending = readPendingServerRuns().filter((item) => (
       item.sessionId === sessionId && activeRunIdsRef.current.has(item.id)
     ));
@@ -974,7 +1016,7 @@ export function useRunPrompt() {
   // Synchronous accept/reject so the composer can keep the draft when the
   // run never started (busy/racing) instead of clearing it into the void.
   const handleSend = useCallback((prompt: string): boolean => {
-    if (!prompt.trim() || isLoading || inFlightRef.current) return false;
+    if (!prompt.trim() || isLoading || preSubmitRef.current) return false;
     void runPrompt(prompt);
     return true;
   }, [isLoading, runPrompt]);

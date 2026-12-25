@@ -205,4 +205,24 @@ describe('mergeSyncedSessionList image identity', () => {
     expect(images[0].dataUrl).toBeUndefined();
     expect(images[1]?.dataUrl).toBe('data:image/png;base64,AAAA');
   });
+
+  it('preserves manual session title over newer non-manual session updates', () => {
+    const local = [{ ...session('s1', 3000), title: 'Auto Title', titleSource: 'auto' as const }];
+    const incoming = [{ ...session('s1', 2000), title: 'My Custom Title', titleSource: 'manual' as const }];
+    const merged = mergeSyncedSessionList(local, incoming, []);
+    expect(merged[0].title).toBe('My Custom Title');
+    expect(merged[0].titleSource).toBe('manual');
+  });
+
+  it('clears syncDirty on fast-clock tombstones clamped by serverNow', () => {
+    const serverNow = 100_000;
+    const local: ChatSyncTombstone[] = [
+      { type: 'message', id: 'm1', sessionId: 's1', deletedAt: serverNow + 120_000, syncDirty: true },
+    ];
+    const incoming: ChatSyncTombstone[] = [
+      { type: 'message', id: 'm1', sessionId: 's1', deletedAt: serverNow + 60_000 },
+    ];
+    const merged = mergeSyncTombstoneLists(local, incoming, undefined, serverNow);
+    expect(merged[0].syncDirty).toBeFalsy();
+  });
 });

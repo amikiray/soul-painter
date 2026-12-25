@@ -55,4 +55,5 @@ model Message {
   extra     String    @default("") // Versioned sync metadata envelope; legacy rows remain plain text
   
   @@index([sessionId, createdAt(sort: Asc)])
+  @@index([sessionId, updatedAt(sort: Desc)])
 }

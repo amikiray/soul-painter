@@ -5,12 +5,11 @@ export interface IncrementalSyncPayload {
   tombstones: ChatSyncTombstone[];
 }
 
-export function syncEntityStamp(value: { createdAt?: number; updatedAt?: number }) {
-  return typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt)
-    ? value.updatedAt
-    : typeof value.createdAt === 'number' && Number.isFinite(value.createdAt)
-      ? value.createdAt
-      : 0;
+export function syncEntityStamp(value: { createdAt?: number; updatedAt?: number; editedAt?: number }) {
+  const updatedAt = typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt) ? value.updatedAt : 0;
+  const editedAt = typeof value.editedAt === 'number' && Number.isFinite(value.editedAt) ? value.editedAt : 0;
+  const createdAt = typeof value.createdAt === 'number' && Number.isFinite(value.createdAt) ? value.createdAt : 0;
+  return Math.max(updatedAt, editedAt, createdAt);
 }
 
 export function shouldSendSyncEntity(

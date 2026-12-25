@@ -58,23 +58,25 @@ export async function imageRefToStoredHit(image: ImageRef, signal?: AbortSignal)
 export async function maskCanvasToImageHit(maskCanvas: HTMLCanvasElement | null, signal?: AbortSignal): Promise<ImageHit | undefined> {
   if (!maskCanvas) return undefined;
   if (signal?.aborted) throw new Error(USER_ABORT_SENTINEL);
+  const { width, height } = maskCanvas;
+  if (width <= 0 || height <= 0) return undefined;
   const srcCtx = maskCanvas.getContext('2d');
   if (!srcCtx) return undefined;
-  const { width, height } = maskCanvas;
   const out = document.createElement('canvas');
   out.width = width;
   out.height = height;
   const ctx = out.getContext('2d');
   if (!ctx) return undefined;
-  const src = srcCtx.getImageData(0, 0, width, height);
-  const dst = ctx.createImageData(width, height);
-  for (let i = 0; i < src.data.length; i += 4) {
-    dst.data[i] = 255;
-    dst.data[i + 1] = 255;
-    dst.data[i + 2] = 255;
-    dst.data[i + 3] = src.data[i + 3] > 0 ? 0 : 255;
+  // Transform pixel buffer in place to avoid allocating a second ~33MB ImageData.
+  const imgData = srcCtx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = 255;
+    data[i + 1] = 255;
+    data[i + 2] = 255;
+    data[i + 3] = data[i + 3] > 0 ? 0 : 255;
   }
-  ctx.putImageData(dst, 0, 0);
+  ctx.putImageData(imgData, 0, 0);
   return canvasToImageHit(out, signal);
 }
 
@@ -99,10 +101,14 @@ export async function hitToFile(hit: ImageHit, index = 0): Promise<File | null> 
   if (!link) link = (await imageHitToStoredUrl(hit)) || '';
   if (!link) return null;
   try {
-    const blob = await (await fetch(link, { signal: AbortSignal.timeout(15_000) })).blob();
-    if (!blob.type.startsWith('image/')) return null;
-    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-    return new File([blob], `ref-${Date.now()}-${index + 1}.${ext}`, { type: blob.type });
+    const res = await fetch(link, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const mime = (blob.type || '').split(';')[0].trim().toLowerCase();
+    if (!mime.startsWith('image/')) return null;
+    const subtype = mime.split('/')[1] || 'png';
+    const ext = subtype === 'jpeg' ? 'jpg' : subtype === 'svg+xml' ? 'svg' : subtype;
+    return new File([blob], `ref-${Date.now()}-${index + 1}.${ext}`, { type: mime });
   } catch {
     return null;
   }

@@ -137,4 +137,28 @@ describe('stream-utils', () => {
     expect(result.text.length).toBeGreaterThanOrEqual(CHAT_STREAM_MAX_ACCUMULATED_CHARS);
     expect(result.text.endsWith('more')).toBe(false);
   });
+
+  it('cancels the underlying stream on early [DONE] and recognizes Claude JSON message_stop', async () => {
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    let pushed = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!pushed) {
+          pushed = true;
+          controller.enqueue(encoder.encode(
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n' +
+            'data: {"type":"message_stop"}\n\n',
+          ));
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const result = await processChatStream(stream, () => {}, 'claude', undefined, { minEmitIntervalMs: 0 });
+    expect(result.text).toBe('hi');
+    expect(cancelled).toBe(true);
+  });
 });

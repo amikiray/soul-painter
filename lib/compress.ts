@@ -25,31 +25,37 @@ async function jpegExifOrientation(file: File): Promise<number | null> {
     let offset = 2;
     while (offset + 4 <= head.length) {
       if (head[offset] !== 0xff) return null;
-      const marker = head[offset + 1];
-      const size = (head[offset + 2] << 8) | head[offset + 3];
-      if (size < 2 || marker === 0xda || marker === 0xd9) return null;
+      // Skip 0xFF fill bytes permitted between JPEG markers.
+      while (offset < head.length && head[offset] === 0xff) offset += 1;
+      if (offset + 2 >= head.length) return null;
+      const marker = head[offset];
+      if (marker === 0xda || marker === 0xd9) return null;
+      const size = (head[offset + 1] << 8) | head[offset + 2];
+      if (size < 2) return null;
       if (marker === 0xe1) {
-        const seg = head.subarray(offset + 4, offset + 2 + size);
-        if (seg[0] !== 0x45 || seg[1] !== 0x78 || seg[2] !== 0x69 || seg[3] !== 0x66) return null; // 'Exif'
-        const tiff = seg.subarray(6);
-        if (tiff.length < 8) return null;
-        const le = tiff[0] === 0x49 && tiff[1] === 0x49;
-        if (!le && !(tiff[0] === 0x4d && tiff[1] === 0x4d)) return null;
-        const u16 = (i: number) => le ? tiff[i] | (tiff[i + 1] << 8) : (tiff[i] << 8) | tiff[i + 1];
-        const u32 = (i: number) => (le
-          ? tiff[i] | (tiff[i + 1] << 8) | (tiff[i + 2] << 16) | (tiff[i + 3] << 24)
-          : (tiff[i] << 24) | (tiff[i + 1] << 16) | (tiff[i + 2] << 8) | tiff[i + 3]) >>> 0;
-        const ifd = u32(4);
-        if (ifd + 2 > tiff.length) return null;
-        const count = u16(ifd);
-        for (let e = 0; e < count; e += 1) {
-          const entry = ifd + 2 + e * 12;
-          if (entry + 12 > tiff.length) break;
-          if (u16(entry) === 0x0112) return u16(entry + 8);
+        const seg = head.subarray(offset + 3, offset + 1 + size);
+        // Non-Exif APP1 segments (e.g. Adobe XMP) may appear before Exif — skip them.
+        if (seg.length >= 14 && seg[0] === 0x45 && seg[1] === 0x78 && seg[2] === 0x69 && seg[3] === 0x66) {
+          const tiff = seg.subarray(6);
+          if (tiff.length < 8) return null;
+          const le = tiff[0] === 0x49 && tiff[1] === 0x49;
+          if (!le && !(tiff[0] === 0x4d && tiff[1] === 0x4d)) return null;
+          const u16 = (i: number) => le ? tiff[i] | (tiff[i + 1] << 8) : (tiff[i] << 8) | tiff[i + 1];
+          const u32 = (i: number) => (le
+            ? tiff[i] | (tiff[i + 1] << 8) | (tiff[i + 2] << 16) | (tiff[i + 3] << 24)
+            : (tiff[i] << 24) | (tiff[i + 1] << 16) | (tiff[i + 2] << 8) | (tiff[i + 3])) >>> 0;
+          const ifd = u32(4);
+          if (ifd + 2 > tiff.length) return null;
+          const count = u16(ifd);
+          for (let e = 0; e < count; e += 1) {
+            const entry = ifd + 2 + e * 12;
+            if (entry + 12 > tiff.length) break;
+            if (u16(entry) === 0x0112) return u16(entry + 8);
+          }
+          return null;
         }
-        return null;
       }
-      offset += 2 + size;
+      offset += 1 + size;
     }
     return null;
   } catch {

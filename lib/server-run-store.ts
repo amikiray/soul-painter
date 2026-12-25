@@ -1,11 +1,11 @@
-import { promises as fs, mkdirSync, renameSync, writeFileSync } from 'fs';
+import { promises as fs, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'fs';
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import type { ServerRunRecord } from '@/lib/server-runs';
 import { publishServerRunUpdate } from '@/lib/server-run-events';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const RUNS_FILE = path.join(DATA_DIR, 'server-runs.json');
-const RUNS_TMP_FILE = `${RUNS_FILE}.tmp`;
 const MAX_STORED_RUNS = 200;
 // Run records carry base64 image payloads; a count cap alone let this file grow
 // past the V8 string limit (~512MB) and fill the disk. Cap serialized bytes too.
@@ -84,6 +84,10 @@ function isRunRecord(item: unknown): item is ServerRunRecord {
 async function readAllRunsUnsafe(): Promise<ServerRunRecord[]> {
   await ensureDataFileSoft();
   if (state.runsCache) {
+    // Unflushed in-memory mutations are authoritative over disk — reloading
+    // on mtimeMs mismatch during a debounce window or after a transient write
+    // error would silently wipe active runs and streaming progress.
+    if (state.dirty) return state.runsCache;
     try {
       const stat = await fs.stat(RUNS_FILE);
       if (stat.mtimeMs === state.cacheMtimeMs) return state.runsCache;
@@ -211,20 +215,28 @@ function prepareRunsForDisk(runs: ServerRunRecord[]) {
 async function writeAllRunsUnsafe(runs: ServerRunRecord[]) {
   await ensureDataFile();
   const { sorted, out } = prepareRunsForDisk(runs);
-  const handle = await fs.open(RUNS_TMP_FILE, 'w');
+  const tmpFile = `${RUNS_FILE}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await handle.writeFile(out, 'utf8');
+    const handle = await fs.open(tmpFile, 'w');
     try {
-      // fsync the tmp file so a crash mid-rename cannot leave a torn store.
-      await handle.sync();
-    } catch {
-      // Non-fatal: filesystems without fsync still get tmp+rename.
+      await handle.writeFile(out, 'utf8');
+      try {
+        // fsync the tmp file so a crash mid-rename cannot leave a torn store.
+        await handle.sync();
+      } catch {
+        // Non-fatal: filesystems without fsync still get tmp+rename.
+      }
+    } finally {
+      await handle.close();
     }
-  } finally {
-    await handle.close();
+    await fs.rename(tmpFile, RUNS_FILE);
+  } catch (error) {
+    await fs.unlink(tmpFile).catch(() => undefined);
+    throw error;
   }
-  await fs.rename(RUNS_TMP_FILE, RUNS_FILE);
   state.runsCache = sorted;
+  state.dirty = false;
+  state.flushFailures = 0;
   try {
     state.cacheMtimeMs = (await fs.stat(RUNS_FILE)).mtimeMs;
   } catch {
@@ -241,17 +253,18 @@ function scheduleFlush(delayMs = FLUSH_DEBOUNCE_MS) {
     state.flushTimer = null;
     enqueueWrite(async () => {
       if (!state.dirty || !state.runsCache) return;
-      state.dirty = false;
       try {
         await writeAllRunsUnsafe(state.runsCache);
-        state.flushFailures = 0;
       } catch (error) {
         state.flushFailures += 1;
         // Re-arm so a transient failure (ENOSPC, rename lock) retries instead
         // of waiting for the next mutation or process exit — with backoff so
         // a persistent failure does not spin on a full re-serialize.
         const delay = Math.min(FLUSH_DEBOUNCE_MS * 2 ** state.flushFailures, FLUSH_RETRY_MAX_MS);
-        state.flushTimer = null;
+        if (state.flushTimer) {
+          clearTimeout(state.flushTimer);
+          state.flushTimer = null;
+        }
         scheduleFlush(delay);
         console.error(`Failed to persist server runs to ${RUNS_FILE} (retrying in ${delay}ms)`, error);
       }
@@ -268,12 +281,14 @@ async function persistPatch(runs: ServerRunRecord[], patch: Partial<ServerRunRec
     scheduleFlush();
     return;
   }
+  // Keep dirty=true while the async write is in flight so a SIGTERM/exit
+  // mid-write still flushes synchronously; writeAllRunsUnsafe clears dirty
+  // only after fs.rename succeeds.
+  state.dirty = true;
   try {
-    state.dirty = false;
     await writeAllRunsUnsafe(runs);
   } catch (error) {
     // Fall back to the debounced path; the record stays valid in memory.
-    state.dirty = true;
     scheduleFlush();
     console.error(`Failed to persist terminal server run state to ${RUNS_FILE}`, error);
   }
@@ -283,13 +298,15 @@ async function persistPatch(runs: ServerRunRecord[], patch: Partial<ServerRunRec
 // tearing down, queued async writes may never run.
 function flushRunsOnExit() {
   if (!state.dirty || !state.runsCache) return;
+  const tmpFile = `${RUNS_FILE}.${process.pid}.${randomUUID()}.tmp`;
   try {
     mkdirSync(DATA_DIR, { recursive: true });
     const { out } = prepareRunsForDisk(state.runsCache);
-    writeFileSync(RUNS_TMP_FILE, out, 'utf8');
-    renameSync(RUNS_TMP_FILE, RUNS_FILE);
+    writeFileSync(tmpFile, out, 'utf8');
+    renameSync(tmpFile, RUNS_FILE);
     state.dirty = false;
   } catch (error) {
+    try { unlinkSync(tmpFile); } catch { /* ignore */ }
     console.error(`Failed to flush server runs to ${RUNS_FILE} on exit`, error);
   }
 }
@@ -300,10 +317,11 @@ if (!state.exitHandlersInstalled) {
   // beforeExit does not fire on uncaughtException or an explicit
   // process.exit(); the sync flush is legal inside the exit event.
   process.on('exit', flushRunsOnExit);
-  // once() removes this listener before it runs, so re-raising the signal hits
-  // the default termination behavior (or another handler) after the flush.
+  // once() removes this listener before it runs; only re-raise when no other
+  // shutdown handler (e.g. Next.js graceful shutdown) owns the signal.
   const flushThenReraise = (signal: 'SIGINT' | 'SIGTERM') => {
     flushRunsOnExit();
+    if (process.listenerCount(signal) > 0) return;
     try {
       process.kill(process.pid, signal);
     } catch {
@@ -343,6 +361,7 @@ export function createServerRun(run: ServerRunRecord) {
     const existing = runs.find((item) => item.id === run.id);
     if (existing) return { created: false as const, run: existing };
     runs.unshift(run);
+    state.dirty = true;
     try {
       await writeAllRunsUnsafe(runs);
     } catch (error) {
@@ -360,20 +379,21 @@ export function createServerRun(run: ServerRunRecord) {
 // overwritten by a late-arriving patch (e.g. cancel racing a completion).
 export function updateServerRunIf(
   id: string,
-  patch: Partial<ServerRunRecord>,
+  patch: Partial<ServerRunRecord> | ((run: ServerRunRecord) => Partial<ServerRunRecord>),
   predicate: (run: ServerRunRecord) => boolean,
 ) {
   return enqueueWrite(async () => {
     const runs = await readAllRunsUnsafe();
     const index = runs.findIndex((item) => item.id === id);
     if (index < 0 || !predicate(runs[index])) return null;
+    const resolvedPatch = typeof patch === 'function' ? patch(runs[index]) : patch;
     const next = {
       ...runs[index],
-      ...patch,
+      ...resolvedPatch,
       updatedAt: Date.now(),
     };
     runs[index] = next;
-    await persistPatch(runs, patch);
+    await persistPatch(runs, resolvedPatch);
     publishServerRunUpdate(next);
     return next;
   });

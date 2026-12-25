@@ -61,19 +61,21 @@ export default function MenuSelect({
     const trigger = triggerRef.current;
     if (trigger) {
       const rect = trigger.getBoundingClientRect();
-      // Flip upward when the trigger is near the viewport bottom and more
-      // room exists above (downward menus in the settings window can land
-      // flush against the screen edge).
-      const spaceBelow = window.innerHeight - rect.bottom;
-      const flipUp = openUp || (spaceBelow < 296 && rect.top > spaceBelow);
+      const spaceAbove = rect.top - 12;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      // Flip upward when requested (unless space below is clearly larger on a
+      // cramped viewport), or when space below is tight and space above wins.
+      const flipUp = openUp
+        ? (spaceAbove >= 120 || spaceAbove >= spaceBelow)
+        : (spaceBelow < 280 && spaceAbove > spaceBelow);
       // Menu width tracks the trigger width (spec: the menu IS the trigger,
       // opened). Clamping left against that exact width keeps the menu
       // horizontally anchored to the trigger on narrow viewports.
       const width = Math.min(rect.width, window.innerWidth - 16);
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-      // Cap the menu height at the room actually available so upward menus on
-      // short viewports can't render their checked item off-screen.
-      const maxHeight = Math.max(120, Math.min(280, flipUp ? rect.top - 12 : window.innerHeight - rect.bottom - 12));
+      // Strictly cap height to available viewport space so menus never clip off-screen.
+      const available = flipUp ? spaceAbove : spaceBelow;
+      const maxHeight = Math.max(48, Math.min(280, Math.floor(available)));
       setMenuPos(flipUp
         ? { left, bottom: window.innerHeight - rect.top + 4, width, maxHeight }
         : { left, top: rect.bottom + 4, width, maxHeight });

@@ -28,8 +28,11 @@ export default function ImageParamSettings() {
   const { lang, t } = useI18n();
   const { images, selectedIndices } = useImages();
   const [customSize, setCustomSize] = useState(false);
+  const [customSizeDraft, setCustomSizeDraft] = useState('');
   const [sizeInvalid, setSizeInvalid] = useState(false);
   const sizeIsPreset = SIZE_PRESETS.some(s => s.value === config.size);
+  const showCustomSizeInput = customSize || !sizeIsPreset;
+  const customSizeValue = customSize ? customSizeDraft : (sizeIsPreset ? '' : config.size);
   const activeImages = selectedIndices.size > 0
     ? images.filter((_, i) => selectedIndices.has(i))
     : [];
@@ -53,25 +56,48 @@ export default function ImageParamSettings() {
                   <span className={labelClass}>{t('sizeLabel')}</span>
                   <MenuSelect
                     ariaLabel={t('sizeLabel')}
-                    value={(customSize || !sizeIsPreset) ? '__custom__' : config.size}
+                    value={showCustomSizeInput ? '__custom__' : config.size}
                     groups={sizeGroups}
                     onSelect={(v) => {
-                      if (v === '__custom__') setCustomSize(true);
-                      else { setCustomSize(false); setSizeInvalid(false); updateConfig('size', v); }
+                      if (v === '__custom__') {
+                        setCustomSizeDraft(CUSTOM_SIZE_PATTERN.test(config.size) ? config.size : '');
+                        setSizeInvalid(false);
+                        setCustomSize(true);
+                      } else {
+                        setCustomSize(false);
+                        setSizeInvalid(false);
+                        updateConfig('size', v);
+                      }
                     }}
                   />
-                  {(customSize || !sizeIsPreset) && (
+                  {showCustomSizeInput && (
                     <input
                       type="text"
                       aria-label={t('customSizeAria')}
-                      value={config.size}
-                      onChange={(e) => { updateConfig('size', e.target.value); setSizeInvalid(false); }}
-                      onBlur={(e) => setSizeInvalid(!CUSTOM_SIZE_PATTERN.test(e.target.value.trim()))}
+                      value={customSizeValue}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCustomSize(true);
+                        setCustomSizeDraft(raw);
+                        setSizeInvalid(false);
+                        if (CUSTOM_SIZE_PATTERN.test(raw.trim())) {
+                          updateConfig('size', raw.trim());
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const trimmed = e.target.value.trim();
+                        const valid = CUSTOM_SIZE_PATTERN.test(trimmed);
+                        setSizeInvalid(!valid);
+                        if (valid) updateConfig('size', trimmed);
+                      }}
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
-                          setSizeInvalid(!CUSTOM_SIZE_PATTERN.test(e.currentTarget.value.trim()));
+                          const trimmed = e.currentTarget.value.trim();
+                          const valid = CUSTOM_SIZE_PATTERN.test(trimmed);
+                          setSizeInvalid(!valid);
+                          if (valid) updateConfig('size', trimmed);
                           e.currentTarget.blur();
                         }
                       }}

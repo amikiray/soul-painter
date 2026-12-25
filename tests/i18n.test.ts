@@ -64,6 +64,7 @@ const EMITTED_MESSAGES = [
   '为防止 SSRF，不允许访问内网或保留 IP。',
   '无法解析 Base URL 的主机名。',
   '为防止 SSRF，不允许访问解析到内网或保留 IP 的主机。',
+  '为防止 SSRF，无法解析或不允许访问该 Base URL 主机。',
   '服务端默认 API Key 已禁用，请配置 SERVER_ACCESS_TOKEN。',
   '缺少或无效的服务端访问令牌。',
   '流式响应返回错误事件',
@@ -128,10 +129,12 @@ describe('translateServerMessage', () => {
     }
   });
 
-  it('translates composed multi-line errors line by line', () => {
+  it('translates composed multi-line errors line by line and preserves stream error details', () => {
     const text = '响应为空\n请检查 API Key 和 Base URL 配置';
     const out = translateServerMessage('en', text);
     expect(out).toBe('Empty response\nCheck the API Key and Base URL configuration.');
+    expect(translateServerMessage('en', '上游返回错误: rate limited')).toBe('Upstream returned an error: rate limited');
+    expect(translateServerMessage('en', '流式响应返回错误事件：boom')).toBe('Stream returned an error event: boom');
   });
 
   it('passes through unknown (upstream provider) messages unchanged', () => {

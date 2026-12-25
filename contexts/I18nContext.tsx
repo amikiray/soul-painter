@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
-import { LANG_STORAGE_KEY, t, type Lang, type MsgKey } from '@/lib/i18n';
+import { currentLang, LANG_STORAGE_KEY, setMemoryLang, t, type Lang, type MsgKey } from '@/lib/i18n';
 
 interface I18nContextValue {
   lang: Lang;
@@ -19,13 +19,16 @@ const I18nContext = createContext<I18nContextValue>({
 // store: both snapshots default to en and the client picks up a stored zh
 // preference after hydration without a setState-in-effect pass.
 const listeners = new Set<() => void>();
-// Overrides localStorage when storage is blocked so the toggle still works
-// for the current session.
-let memoryLang: Lang | null = null;
 
 function subscribeLang(onChange: () => void) {
   const onStorage = (event: StorageEvent) => {
-    if (event.key === LANG_STORAGE_KEY) onChange();
+    if (event.key === null) {
+      setMemoryLang(null);
+      onChange();
+    } else if (event.key === LANG_STORAGE_KEY) {
+      if (event.newValue === null) setMemoryLang(null);
+      onChange();
+    }
   };
   listeners.add(onChange);
   window.addEventListener('storage', onStorage);
@@ -36,11 +39,7 @@ function subscribeLang(onChange: () => void) {
 }
 
 function getLangSnapshot(): Lang {
-  try {
-    const stored = localStorage.getItem(LANG_STORAGE_KEY);
-    if (stored === 'en' || stored === 'zh') return stored;
-  } catch { /* storage blocked */ }
-  return memoryLang ?? 'en';
+  return currentLang();
 }
 
 function getLangServerSnapshot(): Lang {
@@ -55,7 +54,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   }, [lang]);
 
   const setLang = useCallback((next: Lang) => {
-    memoryLang = next;
+    setMemoryLang(next);
     try {
       localStorage.setItem(LANG_STORAGE_KEY, next);
     } catch { /* storage blocked — memoryLang keeps the session choice */ }

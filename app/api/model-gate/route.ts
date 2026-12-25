@@ -20,9 +20,10 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const COOKIE_MAX_AGE = MODEL_GATE_UNLOCK_MAX_AGE_SEC;
-// Gate state changes (taps/clears) per IP per minute.
+// Gate state changes (taps/clears) and reads per IP per minute.
+const MODEL_GATE_GET_RATE_LIMIT = 120;
 const MODEL_GATE_POST_RATE_LIMIT = 60;
-const MODEL_GATE_POST_RATE_WINDOW_MS = 60_000;
+const MODEL_GATE_RATE_WINDOW_MS = 60_000;
 
 function cookieOptions(request: NextRequest, maxAge = COOKIE_MAX_AGE) {
   return {
@@ -57,21 +58,22 @@ async function readGateState(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
+  if (!checkRateLimit(`model-gate-get:${clientIp(request)}`, MODEL_GATE_GET_RATE_LIMIT, MODEL_GATE_RATE_WINDOW_MS)) {
+    return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
+  }
   const current = await readGateState(request);
   const response = NextResponse.json({
     enabled: current.enabled,
     unlocked: current.unlocked,
     message: current.enabled && !current.unlocked ? getRandomModelGateMessage() : '',
   });
-  if (!current.enabled || !current.unlocked) {
-    response.cookies.set(MODEL_GATE_UNLOCKED_COOKIE, '', cookieOptions(request, 0));
-  }
   if (!current.enabled) clearGateCookies(response, request);
+  else if (!current.unlocked) response.cookies.set(MODEL_GATE_UNLOCKED_COOKIE, '', cookieOptions(request, 0));
   return response;
 }
 
 export async function POST(request: NextRequest) {
-  if (!checkRateLimit(`model-gate:${clientIp(request)}`, MODEL_GATE_POST_RATE_LIMIT, MODEL_GATE_POST_RATE_WINDOW_MS)) {
+  if (!checkRateLimit(`model-gate:${clientIp(request)}`, MODEL_GATE_POST_RATE_LIMIT, MODEL_GATE_RATE_WINDOW_MS)) {
     return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
   }
   const limited = await readLimitedText(request, 4096);
@@ -126,9 +128,7 @@ export async function POST(request: NextRequest) {
     unlocked: current.unlocked,
     message: current.enabled && !current.unlocked ? getRandomModelGateMessage() : '',
   });
-  if (!current.enabled || !current.unlocked) {
-    response.cookies.set(MODEL_GATE_UNLOCKED_COOKIE, '', cookieOptions(request, 0));
-  }
   if (!current.enabled) clearGateCookies(response, request);
+  else if (!current.unlocked) response.cookies.set(MODEL_GATE_UNLOCKED_COOKIE, '', cookieOptions(request, 0));
   return response;
 }

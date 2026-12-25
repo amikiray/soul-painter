@@ -37,6 +37,9 @@ interface InitialConfigResult {
   config: AppConfig;
   options: AppOptions;
   hasUrlKey: boolean;
+  hasUrlClaudeKey: boolean;
+  storedApiKey: string;
+  storedClaudeApiKey: string;
 }
 
 interface ChatModelDefaults {
@@ -59,7 +62,7 @@ interface ConfigContextValue {
   defaultBaseUrl: string;
   chatKeySource: 'user' | 'server' | 'inherit' | 'none';
   hasDefaultChatKey: boolean;
-  claudeKeySource: 'user' | 'server' | 'none';
+  claudeKeySource: 'user' | 'server' | 'inherit' | 'none';
   hasDefaultClaudeKey: boolean;
   serverAccessRequired: boolean;
   serverAccessConfigured: boolean;
@@ -149,10 +152,22 @@ function normalizeChatApiFormat(value: unknown): AppConfig['chatApiFormat'] {
     : DEFAULT_CONFIG.chatApiFormat;
 }
 
-function loadInitialConfig(serverConfig: PublicServerConfig): InitialConfigResult {
+function parseStoredObject<T>(raw: string | null): Partial<T> {
+  try {
+    const parsed = JSON.parse(raw || '{}') as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Partial<T>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadInitialConfig(serverConfig: PublicServerConfig, applyUrlParams = true): InitialConfigResult {
   const urlConfig: Partial<AppConfig> = {};
   let hasUrlKey = false;
-  if (typeof window !== 'undefined') {
+  let hasUrlClaudeKey = false;
+  if (applyUrlParams && typeof window !== 'undefined') {
     try {
       const sp = new URLSearchParams(window.location.search);
       // Credential params strip from history regardless of their value —
@@ -172,6 +187,7 @@ function loadInitialConfig(serverConfig: PublicServerConfig): InitialConfigResul
             break;
           case 'claudeapikey':
             urlConfig.claudeApiKey = value;
+            hasUrlClaudeKey = true;
             break;
           case 'baseurl': urlConfig.baseUrl = value; break;
           case 'mode':
@@ -230,15 +246,12 @@ function loadInitialConfig(serverConfig: PublicServerConfig): InitialConfigResul
     } catch { /* ignore */ }
   }
 
-  let storedConfig: Partial<AppConfig> = {};
-  try {
-    storedConfig = JSON.parse(localStorage.getItem(CFG_STORAGE_KEY) || '{}');
-  } catch { /* ignore */ }
-
-  let storedOpts: Partial<AppOptions> = {};
-  try {
-    storedOpts = JSON.parse(localStorage.getItem(OPTS_STORAGE_KEY) || '{}');
-  } catch { /* ignore */ }
+  const storedConfig = parseStoredObject<AppConfig>(
+    typeof localStorage !== 'undefined' ? localStorage.getItem(CFG_STORAGE_KEY) : null,
+  );
+  const storedOpts = parseStoredObject<AppOptions>(
+    typeof localStorage !== 'undefined' ? localStorage.getItem(OPTS_STORAGE_KEY) : null,
+  );
 
   const runtimeDefaults = {
     ...DEFAULT_CONFIG,
@@ -332,7 +345,12 @@ function loadInitialConfig(serverConfig: PublicServerConfig): InitialConfigResul
     )),
   };
 
-  return { config, options, hasUrlKey };
+  const storedApiKey = typeof storedConfig.apiKey === 'string' ? storedConfig.apiKey : '';
+  const storedClaudeApiKey = typeof storedConfig.claudeApiKey === 'string'
+    ? storedConfig.claudeApiKey
+    : (storedConfig.chatApiFormat === 'claude' && typeof storedConfig.chatApiKey === 'string' ? storedConfig.chatApiKey : '');
+
+  return { config, options, hasUrlKey, hasUrlClaudeKey, storedApiKey, storedClaudeApiKey };
 }
 
 function createFallbackInitialConfig(): InitialConfigResult {
@@ -352,6 +370,9 @@ function createFallbackInitialConfig(): InitialConfigResult {
       contextLimit: DEFAULT_OPTIONS.contextLimit as number,
     },
     hasUrlKey: false,
+    hasUrlClaudeKey: false,
+    storedApiKey: '',
+    storedClaudeApiKey: '',
   };
 }
 
@@ -372,10 +393,33 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
   const [modelGateReady, setModelGateReady] = useState(false);
 
   const serverConfigRef = React.useRef<PublicServerConfig | null>(null);
+  // Suppress auto-persist on initial load or cross-tab storage adoption so
+  // hidden tabs never ping-pong writes back and URL credentials aren't saved
+  // to localStorage without explicit user edits.
+  const userEditedRef = React.useRef(false);
+  const clearingRef = React.useRef(false);
+  const urlApiKeyRef = React.useRef<{ value: string; fallbackStored: string } | null>(null);
+  const urlClaudeApiKeyRef = React.useRef<{ value: string; fallbackStored: string } | null>(null);
+
+  const persistConfigPayload = useCallback((cfg: AppConfig, opts: AppOptions) => {
+    if (clearingRef.current || isLocalDataCleared()) return;
+    // Never auto-persist an unedited URL-injected key, while preserving any
+    // previously saved localStorage key instead of overwriting it with ''.
+    const cfgToPersist: AppConfig = {
+      ...cfg,
+      ...(urlApiKeyRef.current && cfg.apiKey === urlApiKeyRef.current.value
+        ? { apiKey: urlApiKeyRef.current.fallbackStored }
+        : {}),
+      ...(urlClaudeApiKeyRef.current && cfg.claudeApiKey === urlClaudeApiKeyRef.current.value
+        ? { claudeApiKey: urlClaudeApiKeyRef.current.fallbackStored }
+        : {}),
+    };
+    try { localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(cfgToPersist)); } catch { /* ignore */ }
+    try { localStorage.setItem(OPTS_STORAGE_KEY, JSON.stringify(opts)); } catch { /* ignore */ }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    try { sessionStorage.removeItem('sp-cleared'); } catch { /* ignore */ }
     void fetchServerConfig()
       .then((serverConfig) => {
         if (cancelled) return;
@@ -394,7 +438,13 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
           claudeTitleModel: serverConfig.defaultClaudeTitleModel,
         });
 
-        const loaded = loadInitialConfig(serverConfig);
+        const loaded = loadInitialConfig(serverConfig, true);
+        urlApiKeyRef.current = loaded.hasUrlKey
+          ? { value: loaded.config.apiKey, fallbackStored: loaded.storedApiKey }
+          : null;
+        urlClaudeApiKeyRef.current = loaded.hasUrlClaudeKey
+          ? { value: loaded.config.claudeApiKey, fallbackStored: loaded.storedClaudeApiKey }
+          : null;
         setInitial(loaded);
         setConfig(loaded.config);
         setOptions(loaded.options);
@@ -407,19 +457,17 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Cross-tab convergence: config/options are saved whole-key, so two tabs
-  // otherwise diverge — the last save wins silently and the losing tab keeps
-  // writing its stale snapshot on every later close. Adopt another tab's
-  // save while THIS tab is hidden (nobody is editing a hidden tab); the
-  // visible tab keeps its in-flight edits and becomes the next writer.
+  // Cross-tab convergence: adopt another tab's save while THIS tab is hidden
+  // without re-applying URL query params or pinging the write back.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== CFG_STORAGE_KEY && event.key !== OPTS_STORAGE_KEY) return;
       if (document.visibilityState === 'visible') return;
-      if (isLocalDataCleared()) return;
+      if (clearingRef.current || isLocalDataCleared()) return;
       const serverConfig = serverConfigRef.current;
       if (!serverConfig) return;
-      const loaded = loadInitialConfig(serverConfig);
+      const loaded = loadInitialConfig(serverConfig, false);
+      userEditedRef.current = false;
       setConfig(loaded.config);
       setOptions(loaded.options);
     };
@@ -438,28 +486,36 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const updateConfig = useCallback(<K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
+    if (clearingRef.current) return;
+    if (key === 'apiKey') urlApiKeyRef.current = null;
+    if (key === 'claudeApiKey') urlClaudeApiKeyRef.current = null;
+    userEditedRef.current = true;
+    clearLocalDataClearedMarker();
     setConfig((prev) => ({ ...prev, [key]: value }));
   }, []);
 
   const updateOption = useCallback(<K extends keyof AppOptions>(key: K, value: AppOptions[K]) => {
+    if (clearingRef.current) return;
+    userEditedRef.current = true;
+    clearLocalDataClearedMarker();
     setOptions((prev) => ({ ...prev, [key]: value }));
   }, []);
 
   const saveConfig = useCallback(() => {
-    // A manual save is an explicit user action — it re-consents to local
-    // persistence after a wipe, so lift the cleared marker before writing.
-    clearLocalDataClearedMarker();
-    if (isLocalDataCleared()) return;
-    localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(config));
-  }, [config]);
+    // Passive Settings close must not undo an in-progress clearAll() or lift
+    // the cleared marker when nothing was edited.
+    if (clearingRef.current || !userEditedRef.current || isLocalDataCleared()) return;
+    persistConfigPayload(config, options);
+  }, [config, options, persistConfigPayload]);
 
   const saveOptions = useCallback(() => {
-    clearLocalDataClearedMarker();
-    if (isLocalDataCleared()) return;
-    localStorage.setItem(OPTS_STORAGE_KEY, JSON.stringify(options));
-  }, [options]);
+    if (clearingRef.current || !userEditedRef.current || isLocalDataCleared()) return;
+    persistConfigPayload(config, options);
+  }, [config, options, persistConfigPayload]);
 
   const clearAll = useCallback(() => {
+    clearingRef.current = true;
+    userEditedRef.current = false;
     markLocalDataCleared();
     // Hard upper bound: no cleanup step below may delay the reload past this.
     const reloadTimer = window.setTimeout(() => { window.location.reload(); }, 10_000);
@@ -506,11 +562,11 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const keySource = useMemo<'url' | 'user' | 'server' | 'none'>(() => {
-    if (initial.hasUrlKey) return 'url';
+    if (initial.hasUrlKey && config.apiKey && config.apiKey === initial.config.apiKey) return 'url';
     if (config.apiKey) return 'user';
     if (hasDefaultKey) return 'server';
     return 'none';
-  }, [initial.hasUrlKey, config.apiKey, hasDefaultKey]);
+  }, [initial.hasUrlKey, initial.config.apiKey, config.apiKey, hasDefaultKey]);
 
   const chatKeySource = useMemo<'user' | 'server' | 'inherit' | 'none'>(() => {
     if (config.chatApiKey) return 'user';
@@ -519,39 +575,37 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     return 'none';
   }, [config.chatApiKey, config.apiKey, hasDefaultChatKey, hasDefaultKey]);
 
-  const claudeKeySource = useMemo<'user' | 'server' | 'none'>(() => {
+  const claudeKeySource = useMemo<'user' | 'server' | 'inherit' | 'none'>(() => {
     if (config.claudeApiKey) return 'user';
     if (hasDefaultClaudeKey) return 'server';
+    if (config.chatApiKey || config.apiKey) return 'inherit';
     return 'none';
-  }, [config.claudeApiKey, hasDefaultClaudeKey]);
+  }, [config.claudeApiKey, config.chatApiKey, config.apiKey, hasDefaultClaudeKey]);
 
   const value = useMemo(() => ({
     config, options, updateConfig, updateOption,
     saveConfig, saveOptions, clearAll, keySource, hasDefaultKey, defaultBaseUrl, chatKeySource, hasDefaultChatKey, claudeKeySource, hasDefaultClaudeKey, serverAccessRequired, serverAccessConfigured, modelGateEnabled, modelGateUnlocked, setModelGateUnlocked, modelDefaults,
   }), [config, options, updateConfig, updateOption, saveConfig, saveOptions, clearAll, keySource, hasDefaultKey, defaultBaseUrl, chatKeySource, hasDefaultChatKey, claudeKeySource, hasDefaultClaudeKey, serverAccessRequired, serverAccessConfigured, modelGateEnabled, modelGateUnlocked, modelDefaults]);
 
-  // Auto-persist config & options on change (debounced)
+  // Auto-persist config & options on user edits (debounced)
   useEffect(() => {
-    if (!ready || isLocalDataCleared()) return;
+    if (!ready || !userEditedRef.current || clearingRef.current || isLocalDataCleared()) return;
     const timer = setTimeout(() => {
-      if (isLocalDataCleared()) return;
-      localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(config));
-      localStorage.setItem(OPTS_STORAGE_KEY, JSON.stringify(options));
+      persistConfigPayload(config, options);
     }, 500);
     return () => clearTimeout(timer);
-  }, [config, options, ready]);
+  }, [config, options, ready, persistConfigPayload]);
 
-  // Force-save on page unload (avoid losing last-second changes)
+  // Force-save pending user edits on page unload
   useEffect(() => {
     if (!ready) return;
     const handleUnload = () => {
-      if (isLocalDataCleared()) return;
-      localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(config));
-      localStorage.setItem(OPTS_STORAGE_KEY, JSON.stringify(options));
+      if (!userEditedRef.current) return;
+      persistConfigPayload(config, options);
     };
     window.addEventListener('beforeunload', handleUnload);
     return () => window.removeEventListener('beforeunload', handleUnload);
-  }, [config, options, ready]);
+  }, [config, options, ready, persistConfigPayload]);
 
   const hydrationReady = ready && modelGateReady;
   return <ConfigContext.Provider value={value}>{hydrationReady ? children : null}</ConfigContext.Provider>;

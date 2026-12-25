@@ -2,10 +2,9 @@ import { isRecord, stringifyTextContent } from '@/lib/api-parsers';
 
 // Shared OpenAI→Claude body conversion for the server runner and the
 // /api/chat/completions proxy. Anthropic requires strictly alternating
-// user/assistant roles: consecutive same-role turns (e.g. a failed or
-// canceled run leaves an unanswered user turn, then the next prompt adds
-// another, or an empty message gets dropped) are merged into one message —
-// otherwise the upstream rejects the whole request.
+// user/assistant roles starting with a user turn: consecutive same-role turns
+// are merged, and any leading assistant turns (e.g. after a whitespace-only
+// user turn was stripped) are dropped.
 export function toClaudeMessagesBody(body: Record<string, unknown>) {
   const sourceMessages = Array.isArray(body.messages) ? body.messages : [];
   const systemParts: string[] = [];
@@ -26,16 +25,25 @@ export function toClaudeMessagesBody(body: Record<string, unknown>) {
     }
   }
 
-  const maxTokens = Number(body.max_tokens ?? body.maxTokens ?? 4096);
+  while (messages[0]?.role === 'assistant') messages.shift();
+
+  const rawMaxTokens = Number(body.max_tokens ?? body.maxTokens ?? 4096);
+  let maxTokens = Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.floor(rawMaxTokens) : 4096;
+  const thinking = isRecord(body.thinking) ? body.thinking : null;
+  const budgetTokens = thinking ? Number(thinking.budget_tokens) : NaN;
+  if (Number.isFinite(budgetTokens) && budgetTokens > 0 && maxTokens <= budgetTokens) {
+    maxTokens = Math.floor(budgetTokens) + 1024;
+  }
+
   const claudeBody: Record<string, unknown> = {
     model: body.model,
     messages,
-    max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 4096,
+    max_tokens: maxTokens,
   };
   if (body.stream !== undefined) claudeBody.stream = Boolean(body.stream);
-  // A client may already send a top-level system string (Claude-shaped
-  // body) — merge it with anything extracted from the messages list.
-  const topLevelSystem = typeof body.system === 'string' ? body.system.trim() : '';
+  // A client may send top-level system as either string or Anthropic text block
+  // array — merge it with anything extracted from the messages list.
+  const topLevelSystem = stringifyTextContent(body.system).trim();
   if (systemParts.length > 0 || topLevelSystem) {
     claudeBody.system = [...systemParts, topLevelSystem].filter(Boolean).join('\n\n');
   }

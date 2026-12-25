@@ -28,8 +28,10 @@ export const CHAT_ASSET_MAX_BODY_BYTES = getPositiveEnvInt(
 export const CHAT_ASSET_CACHE_MAX_AGE_SECONDS = getPositiveEnvInt('CHAT_ASSET_CACHE_MAX_AGE_SECONDS', 60 * 60);
 const ASSET_ID_PATTERN = /^[a-f0-9]{64}\.(png|jpg|jpeg|webp|gif)$/;
 const SESSION_META_FILE = 'meta.json';
+const SESSION_TOUCH_THROTTLE_MS = 60_000;
 let lastCleanupStartedAt = 0;
 let cleanupPromise: Promise<void> | null = null;
+const lastTouchedBySession = new Map<string, number>();
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -88,16 +90,44 @@ function getPositiveEnvInt(name: string, fallback: number) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
+function matchesImageMagicBytes(bytes: Uint8Array, mime: string): boolean {
+  if (mime === 'image/png') {
+    return bytes.length >= 8
+      && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+  }
+  if (mime === 'image/jpeg') {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mime === 'image/gif') {
+    return bytes.length >= 6
+      && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+      && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61;
+  }
+  if (mime === 'image/webp') {
+    return bytes.length >= 12
+      && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  }
+  return false;
+}
+
 function dataUrlToBytes(dataUrl: string): { bytes: Uint8Array; mime: string } {
   const match = dataUrl.match(/^data:([^;,]+)(;base64)?,([\s\S]*)$/);
   if (!match) throw new Error('图片数据无效');
 
-  const mime = match[1].toLowerCase();
+  const rawMime = match[1].toLowerCase();
+  const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   const isBase64 = !!match[2];
   const data = (match[3] || '').replace(/\s+/g, '');
-  const buffer = isBase64
-    ? Buffer.from(data, 'base64')
-    : Buffer.from(decodeURIComponent(data));
+  let buffer: Buffer;
+  try {
+    buffer = isBase64
+      ? Buffer.from(data, 'base64')
+      : Buffer.from(decodeURIComponent(data));
+  } catch {
+    throw new Error('图片数据无效');
+  }
   return { bytes: new Uint8Array(buffer), mime };
 }
 
@@ -114,7 +144,38 @@ export interface PublicRemoteImageUrl {
   addresses: ResolvedAddress[];
 }
 
-export async function assertPublicRemoteUrl(rawUrl: string): Promise<PublicRemoteImageUrl> {
+async function lookupWithDeadline(
+  hostname: string,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<ResolvedAddress[]> {
+  if (signal?.aborted) throw new Error('任务已取消');
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('图片 URL 获取超时');
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    return await Promise.race([
+      dns.lookup(hostname, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('图片 URL 获取超时')), remaining);
+        if (signal) {
+          onAbort = () => reject(new Error('任务已取消'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function assertPublicRemoteUrl(
+  rawUrl: string,
+  deadline = Date.now() + REMOTE_FETCH_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<PublicRemoteImageUrl> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -130,7 +191,7 @@ export async function assertPublicRemoteUrl(rawUrl: string): Promise<PublicRemot
   }
 
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-  if (!hostname || hostname === 'localhost') {
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
     throw new Error('图片 URL 主机不允许访问');
   }
 
@@ -140,7 +201,7 @@ export async function assertPublicRemoteUrl(rawUrl: string): Promise<PublicRemot
     return { url, addresses: [{ address: hostname, family: literalFamily }] };
   }
 
-  const addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+  const addresses = await lookupWithDeadline(hostname, deadline, signal);
   if (addresses.length === 0 || addresses.some((address) => isPrivateIp(address.address))) {
     throw new Error('图片 URL 主机不允许访问');
   }
@@ -154,16 +215,20 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
 
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > MAX_IMAGE_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      throw new Error('图片过大');
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_IMAGE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('图片过大');
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    reader.releaseLock();
   }
 
   const bytes = new Uint8Array(total);
@@ -177,13 +242,20 @@ async function readResponseBytes(response: Response): Promise<Uint8Array> {
 
 export async function fetchRemoteImageBytes(
   rawUrl: string,
+  signal?: AbortSignal,
   redirects = 0,
   deadline = Date.now() + REMOTE_FETCH_TIMEOUT_MS,
 ): Promise<{ bytes: Uint8Array; mime: string }> {
-  const { url, addresses } = await assertPublicRemoteUrl(rawUrl);
-  // DNS validation above shares the same timeout budget as the fetch itself.
+  if (signal?.aborted) throw new Error('任务已取消');
+  const { url, addresses } = await assertPublicRemoteUrl(rawUrl, deadline, signal);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('图片 URL 获取超时');
+  if (signal?.aborted) throw new Error('任务已取消');
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
+  const timeout = setTimeout(() => controller.abort(), remaining);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
     const response = await fetchPinned(url, {
@@ -193,26 +265,39 @@ export async function fetchRemoteImageBytes(
     }, addresses);
 
     if (response.status >= 300 && response.status < 400) {
-      if (redirects >= REMOTE_FETCH_MAX_REDIRECTS) throw new Error('图片重定向次数过多');
       const location = response.headers.get('location');
+      await response.body?.cancel().catch(() => undefined);
+      if (redirects >= REMOTE_FETCH_MAX_REDIRECTS) throw new Error('图片重定向次数过多');
       if (!location) throw new Error('图片重定向无效');
-      return fetchRemoteImageBytes(new URL(location, url).toString(), redirects + 1, deadline);
+      return fetchRemoteImageBytes(new URL(location, url).toString(), signal, redirects + 1, deadline);
     }
 
-    if (!response.ok) throw new Error('图片 URL 获取失败');
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('图片 URL 获取失败');
+    }
 
-    const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!MIME_TO_EXT[mime]) throw new Error('不支持的图片类型');
+    const rawMime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!MIME_TO_EXT[mime]) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('不支持的图片类型');
+    }
 
     const contentLength = Number(response.headers.get('content-length') || 0);
-    if (contentLength > MAX_IMAGE_BYTES) throw new Error('图片过大');
+    if (contentLength > MAX_IMAGE_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('图片过大');
+    }
 
     return { bytes: await readResponseBytes(response), mime };
   } catch (error) {
+    if (signal?.aborted) throw new Error('任务已取消');
     if ((error as Error).name === 'AbortError') throw new Error('图片 URL 获取超时');
     throw error;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -245,13 +330,31 @@ async function readSessionMeta(sessionId: string): Promise<SessionMeta | null> {
   }
 }
 
-export async function touchChatAssetSession(sessionId: string, now = Date.now()) {
+export async function touchChatAssetSession(
+  sessionId: string,
+  now = Date.now(),
+  options: { createDir?: boolean; force?: boolean } = {},
+) {
+  const { createDir = true, force = false } = options;
+  const prevTouched = lastTouchedBySession.get(sessionId) ?? 0;
+  if (!force && !createDir && now - prevTouched < SESSION_TOUCH_THROTTLE_MS) return;
+
   const dir = sessionDir(sessionId);
-  await mkdir(dir, { recursive: true });
-  await writeFile(
-    sessionMetaPath(sessionId),
-    JSON.stringify({ sessionId, lastAccessedAt: now }),
-  );
+  if (createDir) {
+    await mkdir(dir, { recursive: true });
+  }
+  const metaPath = sessionMetaPath(sessionId);
+  // Atomic tmp+rename prevents concurrent readers/cleanup from seeing a
+  // truncated meta.json and falling back to stale dir mtime.
+  const tmpPath = `${metaPath}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  try {
+    await writeFile(tmpPath, JSON.stringify({ sessionId, lastAccessedAt: now }));
+    await rename(tmpPath, metaPath);
+    if (lastTouchedBySession.size > 2000) lastTouchedBySession.clear();
+    lastTouchedBySession.set(sessionId, now);
+  } finally {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+  }
 }
 
 async function listSessionAssets(
@@ -335,8 +438,8 @@ async function cleanupExpiredChatAssetSessions() {
       // Best effort cleanup; ignore directories that disappear mid-scan.
     }
   }
-  // Whole dirs were removed; force the next budget check to re-measure.
-  if (removedAny) storeBytesCache = null;
+  // Whole dirs were removed; force the next budget & eviction checks to re-measure.
+  if (removedAny) invalidateStoreCaches();
 }
 
 function scheduleExpiredChatAssetCleanup() {
@@ -361,6 +464,12 @@ export class ChatAssetStoreFullError extends Error {
 
 let storeBytesCache: { bytes: number; measuredAt: number } | null = null;
 let storeBytesMeasure: Promise<number> | null = null;
+let budgetLock: Promise<void> = Promise.resolve();
+
+function invalidateStoreCaches() {
+  storeBytesCache = null;
+  sessionDirSummaryCache = null;
+}
 
 /** Keep the cached total accurate between full re-measurements. */
 function noteStoredBytesDelta(delta: number) {
@@ -471,33 +580,68 @@ function listSessionDirSummaries(): Promise<SessionDirSummary[]> {
   return sessionDirSummaryMeasure;
 }
 
-/** Enforce the global store budget before a write: evict oldest-idle sessions
- *  until under budget, and fail when eviction cannot make room. */
-async function enforceGlobalStoreBudget(protectedSessionId: string) {
-  let total = await totalStoredBytes();
-  if (total <= CHAT_ASSETS_MAX_TOTAL_BYTES) return;
+/** Enforce the global store budget before a write: serialized so concurrent
+ *  uploads cannot evict and double-subtract the same idle session dir. */
+async function enforceGlobalStoreBudget(protectedSessionId: string): Promise<void> {
+  const prev = budgetLock;
+  let release!: () => void;
+  budgetLock = new Promise<void>((resolve) => { release = resolve; });
+  await prev;
+  try {
+    let total = await totalStoredBytes();
+    if (total <= CHAT_ASSETS_MAX_TOTAL_BYTES) return;
 
-  for (const summary of await listSessionDirSummaries()) {
-    if (total <= CHAT_ASSETS_MAX_TOTAL_BYTES) break;
-    if (summary.sessionId === protectedSessionId) continue;
-    await rm(path.join(CHAT_ASSET_DIR, summary.sessionId), { recursive: true, force: true })
-      .catch(() => undefined);
-    total -= summary.bytes;
-    noteStoredBytesDelta(-summary.bytes);
-    // Drop the evicted dir from the cached scan so a re-entry inside the TTL
-    // cannot double-subtract it.
-    if (sessionDirSummaryCache) {
-      sessionDirSummaryCache.summaries = sessionDirSummaryCache.summaries
-        .filter((item) => item.sessionId !== summary.sessionId);
+    const evictFromSummaries = async (summaries: SessionDirSummary[]) => {
+      for (const summary of summaries) {
+        if (total <= CHAT_ASSETS_MAX_TOTAL_BYTES) break;
+        if (summary.sessionId === protectedSessionId) continue;
+        const targetDir = path.join(CHAT_ASSET_DIR, summary.sessionId);
+        try {
+          await stat(targetDir);
+          await rm(targetDir, { recursive: true, force: true });
+        } catch {
+          // Dir already gone or rm failed — drop stale cache entry without
+          // subtracting phantom bytes.
+          if (sessionDirSummaryCache) {
+            sessionDirSummaryCache.summaries = sessionDirSummaryCache.summaries
+              .filter((item) => item.sessionId !== summary.sessionId);
+          }
+          continue;
+        }
+        lastTouchedBySession.delete(summary.sessionId);
+        total = Math.max(0, total - summary.bytes);
+        noteStoredBytesDelta(-summary.bytes);
+        if (sessionDirSummaryCache) {
+          sessionDirSummaryCache.summaries = sessionDirSummaryCache.summaries
+            .filter((item) => item.sessionId !== summary.sessionId);
+        }
+      }
+    };
+
+    const usedCached = Boolean(
+      sessionDirSummaryCache && Date.now() - sessionDirSummaryCache.measuredAt < SESSION_SUMMARY_REFRESH_MS,
+    );
+    await evictFromSummaries(await listSessionDirSummaries());
+    if (total > CHAT_ASSETS_MAX_TOTAL_BYTES && usedCached) {
+      // Cached summaries may be missing recently-grown evictable sessions —
+      // re-measure once before rejecting with ChatAssetStoreFullError.
+      invalidateStoreCaches();
+      total = await totalStoredBytes();
+      if (total > CHAT_ASSETS_MAX_TOTAL_BYTES) {
+        await evictFromSummaries(await listSessionDirSummaries());
+      }
     }
+    if (total > CHAT_ASSETS_MAX_TOTAL_BYTES) throw new ChatAssetStoreFullError();
+  } finally {
+    release();
   }
-  if (total > CHAT_ASSETS_MAX_TOTAL_BYTES) throw new ChatAssetStoreFullError();
 }
 
 export async function clearChatAssets(sessionId: string) {
   await rm(sessionDir(sessionId), { recursive: true, force: true });
-  // Whole-dir removal: force the next budget check to re-measure.
-  storeBytesCache = null;
+  lastTouchedBySession.delete(sessionId);
+  // Whole-dir removal: force the next budget & eviction checks to re-measure.
+  invalidateStoreCaches();
 }
 
 function errorMessage(error: unknown) {
@@ -525,12 +669,16 @@ export async function copyChatAssetsBetweenSessions(
       // Missing target is expected; copying below handles real failures.
     }
 
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
     try {
-      await copyFile(file.path, targetPath);
+      await copyFile(file.path, tmpPath);
+      await rename(tmpPath, targetPath);
       result.copied += 1;
       noteStoredBytesDelta(file.size);
     } catch (error) {
       result.failed.push({ id: file.name, error: errorMessage(error) });
+    } finally {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
     }
   }
 
@@ -547,10 +695,14 @@ export async function copyChatAssetsBetweenSessions(
 }
 
 export async function saveChatAsset(sessionId: string, bytes: Uint8Array, mime: string): Promise<StoredChatAsset> {
-  const ext = MIME_TO_EXT[mime];
+  const normalizedMime = mime.toLowerCase() === 'image/jpg' ? 'image/jpeg' : mime.toLowerCase();
+  const ext = MIME_TO_EXT[normalizedMime];
   if (!ext) throw new Error('不支持的图片类型');
   if (bytes.byteLength <= 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
     throw new Error('图片过大');
+  }
+  if (!matchesImageMagicBytes(bytes, normalizedMime)) {
+    throw new Error('不支持的图片类型');
   }
 
   // Global budget runs before any write so cookie-rotated anonymous sessions
@@ -561,9 +713,13 @@ export async function saveChatAsset(sessionId: string, bytes: Uint8Array, mime: 
   const id = `${hash}.${ext}`;
   const filePath = assetPath(sessionId, id);
 
-  await touchChatAssetSession(sessionId);
+  await touchChatAssetSession(sessionId, Date.now(), { createDir: true, force: true });
+  let existed = false;
   try {
     await stat(filePath);
+    existed = true;
+    const now = new Date();
+    await utimes(filePath, now, now).catch(() => undefined);
   } catch {
     // Atomic publish — a GET racing a first write must not read (and then
     // cache for an hour) a truncated file. tmp+rename matches
@@ -587,13 +743,15 @@ export async function saveChatAsset(sessionId: string, bytes: Uint8Array, mime: 
     }
     noteStoredBytesDelta(bytes.byteLength);
   }
-  await enforceSessionAssetLimits(sessionId, id);
+  if (!existed) {
+    await enforceSessionAssetLimits(sessionId, id);
+  }
   scheduleExpiredChatAssetCleanup();
 
   return {
     id,
     url: `/api/chat-assets/${id}`,
-    mime,
+    mime: normalizedMime,
     size: bytes.byteLength,
   };
 }
@@ -622,7 +780,8 @@ export async function readChatAsset(sessionId: string, assetId: string) {
   // actively-viewed old image gets evicted ahead of newer unread files.
   const now = new Date();
   await utimes(filePath, now, now).catch(() => undefined);
-  await touchChatAssetSession(sessionId);
+  // Do not recreate deleted session dirs or fail an image read if meta write fails.
+  await touchChatAssetSession(sessionId, now.getTime(), { createDir: false }).catch(() => undefined);
   const ext = path.extname(assetId).slice(1).toLowerCase();
   const mime = EXT_TO_MIME[ext] || 'application/octet-stream';
   return { bytes, mime };

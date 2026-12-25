@@ -10,9 +10,16 @@ import { assertServerDefaultAccess, serverDefaultAccessAuthorized } from './serv
 import { isSameUpstreamBaseUrl, resolveUpstreamBaseUrl } from './upstream-security';
 import { fetchPinned, type ResolvedAddress } from './pinned-fetch';
 import { readLimitedText } from './limited-body';
+import { resolveServerDefaultCredentials } from './env';
+import { checkRateLimit, clientIp } from './rate-limit';
 
 export const TIMEOUT_SEC = 600;
 export const MAX_BODY_SIZE = 32 * 1024 * 1024;
+
+// Proxied upstream calls cost money: cap requests per IP per minute before any
+// body is read. The `proxy:` bucket is shared across all proxy routes.
+const PROXY_RATE_LIMIT = 30;
+const PROXY_RATE_WINDOW_MS = 60_000;
 
 export interface ValidatedRequest {
   apiKey: string;
@@ -44,6 +51,33 @@ function isAllowedCorsOrigin(origin: string) {
   ).has(origin);
 }
 
+/** Attach CORS headers uniformly to any proxy response (errors and streams). */
+export function withCorsHeaders<T extends Response>(response: T, origin: string): T {
+  if (isAllowedCorsOrigin(origin)) {
+    response.headers.set('Access-Control-Allow-Origin', origin);
+    response.headers.set('Access-Control-Allow-Credentials', 'true');
+    response.headers.set('Vary', 'Origin');
+  }
+  return response;
+}
+
+export function proxyErrorResponse(origin: string, message: string, status: number, code?: string) {
+  return withCorsHeaders(
+    NextResponse.json(
+      { error: code ? { code, message } : { message } },
+      { status },
+    ),
+    origin,
+  );
+}
+
+export function checkProxyRateLimit(request: NextRequest): NextResponse | null {
+  if (!checkRateLimit(`proxy:${clientIp(request)}`, PROXY_RATE_LIMIT, PROXY_RATE_WINDOW_MS)) {
+    return proxyErrorResponse(request.headers.get('origin') || '', '请求过于频繁，请稍后再试', 429);
+  }
+  return null;
+}
+
 export function corsPreflightResponse(request: NextRequest) {
   const origin = request.headers.get('origin') || '';
   if (!isAllowedCorsOrigin(origin)) {
@@ -53,6 +87,7 @@ export function corsPreflightResponse(request: NextRequest) {
     status: 204,
     headers: {
       'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Credentials': 'true',
       'Access-Control-Allow-Methods': 'POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-API-Key, X-Base-URL, X-Chat-API-Format, X-Server-Access-Token',
       'Access-Control-Max-Age': '600',
@@ -64,55 +99,36 @@ export function corsPreflightResponse(request: NextRequest) {
 /** Validate API key, base URL, and body size. Returns validated values or an error Response.
  *  Chat requests can use OpenAI-compatible or Claude-specific defaults. */
 export async function validateRequest(request: NextRequest, kind: RequestKind = 'image'): Promise<ValidatedRequest | NextResponse> {
+  const origin = request.headers.get('origin') || '';
   const modelGateUnlocked = await verifyModelGateUnlockToken(request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value);
   if (isModelGateEnabled() && !modelGateUnlocked) {
-    return NextResponse.json(
-      { error: { code: 'model_gate_locked', message: getRandomModelGateMessage() } },
-      { status: 418 }
-    );
+    return proxyErrorResponse(origin, getRandomModelGateMessage(), 418, 'model_gate_locked');
   }
 
-  const keyEnv = kind === 'claude'
-    ? (process.env.DEFAULT_CLAUDE_API_KEY || process.env.DEFAULT_CHAT_API_KEY || process.env.DEFAULT_API_KEY)
-    : kind === 'chat'
-      ? (process.env.DEFAULT_CHAT_API_KEY || process.env.DEFAULT_API_KEY)
-      : process.env.DEFAULT_API_KEY;
-  const urlEnv = kind === 'claude'
-    ? (process.env.DEFAULT_CLAUDE_BASE_URL || process.env.DEFAULT_CHAT_BASE_URL || process.env.DEFAULT_BASE_URL)
-    : kind === 'chat'
-      ? (process.env.DEFAULT_CHAT_BASE_URL || process.env.DEFAULT_BASE_URL)
-      : process.env.DEFAULT_BASE_URL;
+  const contentLength = parseInt(request.headers.get('content-length') || '0', 10);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_SIZE) {
+    return proxyErrorResponse(origin, `请求体 ${(contentLength / 1024 / 1024).toFixed(1)}MB 超过上限 32MB`, 413);
+  }
 
-  const suppliedApiKey = request.headers.get('x-api-key') || '';
+  const { url: urlEnv, apiKey: keyEnv } = resolveServerDefaultCredentials(kind);
+
+  const suppliedApiKey = (request.headers.get('x-api-key') || '').trim();
   const requestedBaseUrl = request.headers.get('x-base-url') || '';
   const serverAccessToken = request.headers.get('x-server-access-token');
-  const baseUrl = normalizeUpstreamBaseUrl(requestedBaseUrl || urlEnv || '');
+  const baseUrl = normalizeUpstreamBaseUrl(requestedBaseUrl || urlEnv);
   if (!baseUrl) {
-    return NextResponse.json(
-      { error: { message: 'Base URL 无效或未配置。仅允许 http/https 协议。' } },
-      { status: 400 },
-    );
+    return proxyErrorResponse(origin, 'Base URL 无效或未配置。仅允许 http/https 协议。', 400);
   }
   const usesServerDefault = !suppliedApiKey;
-  if (usesServerDefault && !isSameUpstreamBaseUrl(baseUrl, urlEnv || '')) {
-    return NextResponse.json(
-      { error: { message: '自定义 Base URL 必须同时提供 API Key。' } },
-      { status: 401 },
-    );
+  if (usesServerDefault && !isSameUpstreamBaseUrl(baseUrl, urlEnv)) {
+    return proxyErrorResponse(origin, '自定义 Base URL 必须同时提供 API Key。', 401);
   }
   if (usesServerDefault) {
     try {
       assertServerDefaultAccess(serverAccessToken);
     } catch (error) {
-      return NextResponse.json({ error: { message: (error as Error).message } }, { status: 401 });
+      return proxyErrorResponse(origin, (error as Error).message, 401);
     }
-  }
-  let addresses: ResolvedAddress[] = [];
-  try {
-    const trustedBaseUrls = serverDefaultAccessAuthorized(serverAccessToken) ? [urlEnv || ''] : [];
-    addresses = (await resolveUpstreamBaseUrl(baseUrl, trustedBaseUrls)).addresses;
-  } catch (error) {
-    return NextResponse.json({ error: { message: (error as Error).message } }, { status: 400 });
   }
 
   const apiKey = suppliedApiKey || keyEnv;
@@ -122,18 +138,15 @@ export async function validateRequest(request: NextRequest, kind: RequestKind = 
       : kind === 'chat'
         ? 'DEFAULT_CHAT_API_KEY 或 DEFAULT_API_KEY'
         : 'DEFAULT_API_KEY';
-    return NextResponse.json(
-      { error: { message: `未配置 API Key。请在设置中填写，或在服务端 .env 中设置 ${envName}。` } },
-      { status: 401 }
-    );
+    return proxyErrorResponse(origin, `未配置 API Key。请在设置中填写，或在服务端 .env 中设置 ${envName}。`, 401);
   }
 
-  const contentLength = parseInt(request.headers.get('content-length') || '0', 10);
-  if (contentLength > MAX_BODY_SIZE) {
-    return NextResponse.json(
-      { error: { message: `请求体 ${(contentLength / 1024 / 1024).toFixed(1)}MB 超过上限 32MB` } },
-      { status: 413 }
-    );
+  let addresses: ResolvedAddress[] = [];
+  try {
+    const trustedBaseUrls = serverDefaultAccessAuthorized(serverAccessToken) ? [urlEnv] : [];
+    addresses = (await resolveUpstreamBaseUrl(baseUrl, trustedBaseUrls)).addresses;
+  } catch (error) {
+    return proxyErrorResponse(origin, (error as Error).message, 400);
   }
 
   return { apiKey, baseUrl, addresses };
@@ -151,29 +164,72 @@ async function proxyUpstreamBodyStream(
   const url = buildUpstreamUrl(baseUrl, path);
   console.log(`[proxy-stream] POST ${url}`);
 
-  const stream = new ReadableStream({
-    async start(ctrl) {
-      const encoder = new TextEncoder();
-      const upstreamController = new AbortController();
-      const timeoutId = setTimeout(() => upstreamController.abort(), TIMEOUT_SEC * 1000);
+  const encoder = new TextEncoder();
+  const upstreamController = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let keepalive: ReturnType<typeof setInterval> | null = null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let readerDone = false;
+  let cleaned = false;
 
-      const abortUpstream = () => upstreamController.abort();
-      if (requestSignal) {
-        requestSignal.addEventListener('abort', abortUpstream, { once: true });
+  const stopKeepalive = () => {
+    if (keepalive) {
+      clearInterval(keepalive);
+      keepalive = null;
+    }
+  };
+
+  const abortUpstream = () => upstreamController.abort();
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    stopKeepalive();
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+    requestSignal?.removeEventListener('abort', abortUpstream);
+    if (reader) {
+      const activeReader = reader;
+      reader = null;
+      if (!readerDone) {
+        void activeReader.cancel().catch(() => undefined).finally(() => {
+          try { activeReader.releaseLock(); } catch { /* already released */ }
+        });
+      } else {
+        try { activeReader.releaseLock(); } catch { /* already released */ }
+      }
+    }
+  };
+
+  const emitProxyError = (ctrl: ReadableStreamDefaultController<Uint8Array>, status: number, message: string) => {
+    try {
+      const payload = JSON.stringify({ error: true, status, message });
+      ctrl.enqueue(encoder.encode(options.sseExpected ? `data: ${payload}\n\n` : payload));
+      ctrl.close();
+    } catch { /* already closed */ }
+  };
+
+  // Pull-driven stream: start() establishes the upstream response while
+  // pull() reads one chunk at a time so downstream backpressure propagates to
+  // the upstream socket, and cancel() aborts the upstream request immediately.
+  const stream = new ReadableStream<Uint8Array>({
+    async start(ctrl) {
+      if (requestSignal?.aborted) {
+        cleanup();
+        ctrl.close();
+        return;
       }
 
-      let keepalive: ReturnType<typeof setInterval> | null = null;
-      const stopKeepalive = () => {
-        if (keepalive) {
-          clearInterval(keepalive);
-          keepalive = null;
-        }
-      };
+      timeoutId = setTimeout(() => upstreamController.abort(), TIMEOUT_SEC * 1000);
+      requestSignal?.addEventListener('abort', abortUpstream, { once: true });
+
       if (options.sseExpected) {
         keepalive = setInterval(() => {
-          try { ctrl.enqueue(encoder.encode(': keepalive\n\n')); } catch { /* closed */ }
+          try { ctrl.enqueue(encoder.encode(': keepalive\n\n')); } catch { stopKeepalive(); }
         }, 25_000);
-        try { ctrl.enqueue(encoder.encode(': keepalive\n\n')); } catch { /* closed */ }
+        try { ctrl.enqueue(encoder.encode(': keepalive\n\n')); } catch { stopKeepalive(); }
       }
 
       try {
@@ -187,11 +243,6 @@ async function proxyUpstreamBodyStream(
             };
         if (options.contentType) headers['Content-Type'] = options.contentType;
 
-        if (requestSignal?.aborted) {
-          ctrl.close();
-          return;
-        }
-
         const res = await fetchPinned(url, {
           method: 'POST',
           headers,
@@ -204,69 +255,88 @@ async function proxyUpstreamBodyStream(
           stopKeepalive();
           const limited = await readLimitedText(res, 64 * 1024).catch(() => ({ text: '' }) as const);
           const text = 'tooLarge' in limited ? '(upstream error body too large)' : limited.text;
-          const payload = JSON.stringify({ error: true, status: res.status, message: text });
-          // Non-SSE consumers expect a plain JSON body; an SSE frame would
-          // corrupt their parse.
-          ctrl.enqueue(encoder.encode(options.sseExpected ? `data: ${payload}\n\n` : payload));
-          ctrl.close();
+          emitProxyError(ctrl, res.status, text);
+          cleanup();
           return;
         }
 
-        const reader = res.body.getReader();
-        while (true) {
-          if (requestSignal?.aborted) {
-            await reader.cancel().catch(() => {});
-            break;
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          // First upstream byte received; keepalive is only needed while waiting.
-          stopKeepalive();
-          if (requestSignal?.aborted) {
-            await reader.cancel().catch(() => {});
-            break;
-          }
-          ctrl.enqueue(value);
+        if (cleaned || requestSignal?.aborted) {
+          await res.body.cancel().catch(() => undefined);
+          cleanup();
+          try { ctrl.close(); } catch { /* already closed */ }
+          return;
         }
-        ctrl.close();
+
+        reader = res.body.getReader();
       } catch (err: unknown) {
-        if (requestSignal?.aborted) {
+        if (cleaned || requestSignal?.aborted) {
+          cleanup();
           try { ctrl.close(); } catch { /* already closed */ }
           return;
         }
         const msg = err instanceof Error && err.name === 'AbortError'
           ? `上游请求超时 (${TIMEOUT_SEC}s)`
           : `代理连接失败: ${(err as Error).message}`;
-        try {
-          const payload = JSON.stringify({ error: true, status: 502, message: msg });
-          ctrl.enqueue(encoder.encode(options.sseExpected ? `data: ${payload}\n\n` : payload));
-          ctrl.close();
-        } catch { /* already closed */ }
-      } finally {
-        stopKeepalive();
-        clearTimeout(timeoutId);
-        if (requestSignal) {
-          requestSignal.removeEventListener('abort', abortUpstream);
-        }
+        emitProxyError(ctrl, 502, msg);
+        cleanup();
       }
+    },
+
+    async pull(ctrl) {
+      if (!reader) return;
+      if (cleaned || requestSignal?.aborted) {
+        cleanup();
+        try { ctrl.close(); } catch { /* already closed */ }
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          readerDone = true;
+          cleanup();
+          try { ctrl.close(); } catch { /* already closed */ }
+          return;
+        }
+        // First upstream byte received; keepalive is only needed while waiting.
+        stopKeepalive();
+        if (cleaned || requestSignal?.aborted) {
+          cleanup();
+          try { ctrl.close(); } catch { /* already closed */ }
+          return;
+        }
+        ctrl.enqueue(value);
+      } catch (err: unknown) {
+        if (cleaned || requestSignal?.aborted) {
+          cleanup();
+          try { ctrl.close(); } catch { /* already closed */ }
+          return;
+        }
+        const msg = err instanceof Error && err.name === 'AbortError'
+          ? `上游请求超时 (${TIMEOUT_SEC}s)`
+          : `代理连接失败: ${(err as Error).message}`;
+        emitProxyError(ctrl, 502, msg);
+        cleanup();
+      }
+    },
+
+    cancel() {
+      upstreamController.abort();
+      cleanup();
     },
   });
 
   const responseHeaders: Record<string, string> = {
-    'Content-Type': 'text/event-stream',
+    'Content-Type': options.sseExpected ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
     'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no',
   };
-  if (isAllowedCorsOrigin(origin)) {
-    responseHeaders['Access-Control-Allow-Origin'] = origin;
-    responseHeaders.Vary = 'Origin';
+  if (options.sseExpected) {
+    responseHeaders['X-Accel-Buffering'] = 'no';
   }
 
-  return new Response(stream, {
+  return withCorsHeaders(new Response(stream, {
     status: 200,
     headers: responseHeaders,
-  });
+  }), origin);
 }
 
 /** Proxy a JSON request body as a streaming response with keepalive. */

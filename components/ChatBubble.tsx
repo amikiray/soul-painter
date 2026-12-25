@@ -103,8 +103,15 @@ function imageKey(hit: ImageHit, index: number) {
 
 const EMPTY_IMG_ERRORS = new Set<string>();
 
+function isSafeOpenableImageLink(link: string): boolean {
+  return /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(link)
+    || /^https?:\/\//i.test(link)
+    || link.startsWith('/api/chat-assets/');
+}
+
 function downloadHit(hit: ImageHit, i: number) {
-  const link = hit.dataUrl || hit.url || '';
+  const link = (hit.dataUrl || hit.url || '').trim();
+  if (!isSafeOpenableImageLink(link)) return;
   const isData = !!hit.dataUrl;
   const ext = getExt(link, isData);
   if (link.startsWith('data:')) {
@@ -113,7 +120,7 @@ function downloadHit(hit: ImageHit, i: number) {
     a.download = `micu-${Date.now()}-${i + 1}.${ext}`;
     a.click();
   } else {
-    window.open(link, '_blank');
+    window.open(link, '_blank', 'noopener,noreferrer');
   }
 }
 
@@ -159,19 +166,25 @@ const ChatBubble = React.memo(function ChatBubble({
     };
   }, []);
 
+  const hasThinking = Boolean(message.thinking);
+  const thinkingDone = Boolean(message.thinkingDone);
+
   React.useEffect(() => {
-    const hasThinking = !!message.thinking;
-    const done = !!message.thinkingDone;
     const prev = thinkingEdgeRef.current;
-    thinkingEdgeRef.current = { hasThinking, done };
+    thinkingEdgeRef.current = { hasThinking, done: thinkingDone };
+    // Reset user touch when a regenerated message clears thinking.
+    if (!hasThinking && prev.hasThinking) {
+      thinkingTouchedRef.current = false;
+      return;
+    }
     if (thinkingTouchedRef.current) return;
-    // Only auto-open/close on the real edges: thinking appearing, or it
-    // finishing — never mid-stream updates and never after the user toggled.
-    if ((hasThinking && !prev.hasThinking) || (done && !prev.done)) {
-      const timeoutId = setTimeout(() => setThinkingOpen(!done), 0);
+    // Depend on booleans (not the raw thinking string) so rapid streamed tokens
+    // do not tear down and cancel the auto-open / auto-close transition.
+    if ((hasThinking && !prev.hasThinking) || (thinkingDone && !prev.done)) {
+      const timeoutId = setTimeout(() => setThinkingOpen(!thinkingDone), 0);
       return () => clearTimeout(timeoutId);
     }
-  }, [message.thinking, message.thinkingDone]);
+  }, [hasThinking, thinkingDone]);
 
   const handleCopyText = async () => {
     // Error bubbles store their message in `prompt` (translated for display)
@@ -383,16 +396,20 @@ const ChatBubble = React.memo(function ChatBubble({
                       {visibleImages.map((hit, i) => {
                         const link = hit.dataUrl || hit.url || '';
                         const isData = !!hit.dataUrl;
+                        const prefix = visibleImages.length > 1 ? `#${i + 1} ` : '';
                         return (
-                          <span key={imageKey(hit, i)} className="flex gap-6">
+                          <span key={imageKey(hit, i)} className="flex items-center gap-6">
+                            {prefix && <span className="font-mono text-body-10 text-theme-muted">{prefix.trim()}</span>}
                             <button
                               onClick={() => setLightbox(link)}
+                              aria-label={`${prefix}${t('zoom')}`}
                               className="cursor-pointer px-12 py-4 font-mono text-body-10 uppercase ring-1 ring-theme-fg/30 hover:bg-theme-fg/10"
                             >
                               {t('zoom')}
                             </button>
                             <button
                               onClick={() => downloadHit(hit, i)}
+                              aria-label={`${prefix}${isData ? t('download') : t('openImage')}`}
                               className="cursor-pointer px-12 py-4 font-mono text-body-10 uppercase ring-1 ring-theme-fg/30 hover:bg-theme-fg/10"
                             >
                               {isData ? t('download') : t('openImage')}
@@ -400,6 +417,7 @@ const ChatBubble = React.memo(function ChatBubble({
                             {onUseAsReference && (
                               <button
                                 onClick={() => onUseAsReference(hit, i, message.id)}
+                                aria-label={`${prefix}${t('useAsRef')}`}
                                 className="cursor-pointer px-12 py-4 font-mono text-body-10 uppercase ring-1 ring-theme-fg/30 hover:bg-theme-fg/10"
                               >
                                 {t('useAsRef')}

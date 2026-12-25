@@ -40,6 +40,18 @@ describe('splitThinkTaggedContent', () => {
     expect(parts.thinking).toBe('mid');
     expect(parts.thinkingDone).toBe(false);
   });
+
+  it('ignores self-closing reasoning tags and requires matching closing tags', () => {
+    const selfClosed = splitThinkTaggedContent('<think/>visible answer');
+    expect(selfClosed.text).toBe('visible answer');
+    expect(selfClosed.thinking).toBe('');
+    expect(selfClosed.thinkingDone).toBe(true);
+
+    const nested = splitThinkTaggedContent('<think>comparing <analysis>nested</analysis> details</think>final');
+    expect(nested.text).toBe('final');
+    expect(nested.thinking).toContain('details');
+    expect(nested.thinkingDone).toBe(true);
+  });
 });
 
 describe('composeChatContentParts', () => {

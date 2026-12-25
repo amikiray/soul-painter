@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createHash, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'crypto';
+import { promisify } from 'util';
 import { checkRateLimit, clientIp, isRateLimited } from '@/lib/rate-limit';
 import {
   copyChatAssetsBetweenSessions,
@@ -8,12 +9,17 @@ import {
   createUserChatAssetSession,
   getAnonymousChatAssetSessionId,
   setChatAssetSession,
+  setUserSecretCache,
 } from '@/lib/chat-asset-session';
+import { normalizeChatImageUrl } from '@/lib/chat-asset-client';
 import { migrateRuntimeAssetSession } from '@/lib/server-runner';
 import { prepareDatabase, prisma } from '@/lib/prisma';
 import { decodeSyncMessageMetadata, encodeSyncMessageMetadata } from '@/lib/chat-sync-message';
 import { acceptClientEntityStamp } from '@/lib/chat-sync-lww';
 import { readLimitedText } from '@/lib/limited-body';
+
+const scryptAsync = promisify(scryptCallback);
+const SCRYPT_PREFIX = 'scrypt$';
 
 const CHAT_SYNC_MAX_BODY_BYTES = 5 * 1024 * 1024;
 const CHAT_SYNC_WRITE_RETRIES = 4;
@@ -90,10 +96,74 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function hashSecret(username: string, secret: string) {
+function hashLegacySecret(username: string, secret: string) {
   return createHash('sha256')
     .update(`${username}\0${secret}`)
     .digest('hex');
+}
+
+async function hashScryptSecret(secret: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(secret, salt, 32)) as Buffer;
+  return `${SCRYPT_PREFIX}${salt}$${derived.toString('hex')}`;
+}
+
+async function verifyStoredSecret(
+  stored: string,
+  secret: string,
+  storedUsername: string,
+  normalizedUsername: string,
+): Promise<{ valid: boolean; needsUpgrade: boolean }> {
+  if (stored.startsWith(SCRYPT_PREFIX)) {
+    const parts = stored.slice(SCRYPT_PREFIX.length).split('$');
+    if (parts.length !== 2 || !parts[0] || !/^[a-f0-9]{64}$/i.test(parts[1])) {
+      return { valid: false, needsUpgrade: false };
+    }
+    const derived = (await scryptAsync(secret, parts[0], 32)) as Buffer;
+    const expected = Buffer.from(parts[1], 'hex');
+    return {
+      valid: derived.length === expected.length && timingSafeEqual(derived, expected),
+      needsUpgrade: false,
+    };
+  }
+  // Legacy SHA-256 hash: check both exact stored username casing (for legacy
+  // mixed-case rows) and lowercased username.
+  const matched = safeSecretEqual(stored, hashLegacySecret(storedUsername, secret))
+    || (storedUsername !== normalizedUsername && safeSecretEqual(stored, hashLegacySecret(normalizedUsername, secret)));
+  return { valid: matched, needsUpgrade: matched };
+}
+
+function sanitizeSyncedImages(value: unknown): string {
+  if (!Array.isArray(value)) return '[]';
+  const cleaned: Array<{ url: string }> = [];
+  for (const item of value.slice(0, 10)) {
+    if (!item || typeof item !== 'object') continue;
+    const url = normalizeChatImageUrl((item as { url?: unknown }).url);
+    if (url) cleaned.push({ url });
+  }
+  const json = JSON.stringify(cleaned);
+  return json.length <= CHAT_SYNC_MAX_FIELD_CHARS ? json : '[]';
+}
+
+function sanitizeSyncedRequest(value: unknown): Record<string, unknown> | undefined {
+  const req = asRecord(value);
+  if (!req) return undefined;
+  const refs = Array.isArray(req.referenceImages)
+    ? req.referenceImages.slice(0, 16).flatMap((entry) => {
+        const ref = asRecord(entry);
+        const imgRec = asRecord(ref?.image);
+        const imgUrl = normalizeChatImageUrl(imgRec?.url);
+        if (!imgUrl) return [];
+        const maskRec = asRecord(ref?.mask);
+        const maskUrl = normalizeChatImageUrl(maskRec?.url);
+        return [maskUrl ? { image: { url: imgUrl }, mask: { url: maskUrl } } : { image: { url: imgUrl } }];
+      })
+    : [];
+  return {
+    ...req,
+    systemPrompt: typeof req.systemPrompt === 'string' ? req.systemPrompt.slice(0, 32 * 1024) : '',
+    referenceImages: refs,
+  };
 }
 
 class ChatSyncHttpError extends Error {
@@ -134,7 +204,12 @@ function safeSecretEqual(actual: string, expected: string) {
 }
 
 function entityStamp(value: Record<string, unknown>, maxStamp: number) {
-  return clampStamp(cleanNumber(value.updatedAt, cleanNumber(value.createdAt, 0)), maxStamp);
+  const stamp = Math.max(
+    cleanNumber(value.updatedAt, 0),
+    cleanNumber(value.editedAt, 0),
+    cleanNumber(value.createdAt, 0),
+  );
+  return clampStamp(stamp, maxStamp);
 }
 
 // LWW compares client stamps to the row's stored clientStamp — both live in
@@ -213,7 +288,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: '同步数据格式错误' }, { status: 400 });
     }
 
-    const username = normalizeUsername(body.username);
+    const rawUsername = cleanString(body.username).slice(0, 32);
+    const username = normalizeUsername(rawUsername);
     const secret = cleanString(body.secret);
     if (!username || secret.length < 4) {
       return NextResponse.json({ error: '请输入玩家名和至少 4 位同步密钥' }, { status: 400 });
@@ -226,24 +302,69 @@ export async function POST(request: NextRequest) {
 
     await prepareDatabase();
 
-    const secretHash = hashSecret(username, secret);
     const existingUsers = await findUsersByNormalizedUsername(username);
+    let matchedUser: ChatSyncUser | undefined;
     if (existingUsers.length > 1) {
-      throw new ChatSyncHttpError('用户名大小写冲突，请使用最初创建时的名字大小写登录', 409);
+      // Query exact casing directly so 3+ legacy case-variant accounts still resolve.
+      matchedUser = (await prisma.user.findUnique({
+        where: { username: rawUsername },
+        select: { id: true, username: true, secret: true },
+      })) ?? undefined;
+      if (!matchedUser) {
+        throw new ChatSyncHttpError('用户名大小写冲突，请使用最初创建时的名字大小写登录', 409);
+      }
+    } else {
+      matchedUser = existingUsers[0];
     }
-    if (existingUsers.length === 0 && secret.length < CHAT_SYNC_NEW_SECRET_MIN) {
+    if (!matchedUser && secret.length < CHAT_SYNC_NEW_SECRET_MIN) {
       return NextResponse.json({ error: '新账号同步密钥至少需要 6 位' }, { status: 400 });
     }
-    const user = existingUsers[0] ?? await (async () => {
+    let user = matchedUser;
+    if (!user) {
       if (!checkRateLimit(`chat-sync-create:${clientIp(request)}`, CHAT_SYNC_CREATE_RATE_LIMIT, CHAT_SYNC_CREATE_RATE_WINDOW_MS)) {
         throw new ChatSyncHttpError('账号创建过于频繁，请稍后再试', 429);
       }
-      return createChatSyncUser(username, secretHash);
-    })();
-
-    if (!safeSecretEqual(user.secret, secretHash)) {
-      checkRateLimit(authRateKey, CHAT_SYNC_AUTH_RATE_LIMIT, CHAT_SYNC_AUTH_RATE_WINDOW_MS);
-      return NextResponse.json({ error: '玩家名或同步密钥错误' }, { status: 401 });
+      const newSecretHash = await hashScryptSecret(secret);
+      user = await createChatSyncUser(username, newSecretHash);
+      // If a concurrent request created this username first, upsert returned
+      // that existing row unchanged — verify the caller's secret against it!
+      if (!safeSecretEqual(user.secret, newSecretHash)) {
+        const verification = await verifyStoredSecret(user.secret, secret, user.username, username);
+        if (!verification.valid) {
+          checkRateLimit(authRateKey, CHAT_SYNC_AUTH_RATE_LIMIT, CHAT_SYNC_AUTH_RATE_WINDOW_MS);
+          return NextResponse.json({ error: '玩家名或同步密钥错误' }, { status: 401 });
+        }
+      }
+      setUserSecretCache(user.id, user.secret);
+    } else {
+      const verification = await verifyStoredSecret(user.secret, secret, user.username, username);
+      if (!verification.valid) {
+        checkRateLimit(authRateKey, CHAT_SYNC_AUTH_RATE_LIMIT, CHAT_SYNC_AUTH_RATE_WINDOW_MS);
+        return NextResponse.json({ error: '玩家名或同步密钥错误' }, { status: 401 });
+      }
+      if (verification.needsUpgrade) {
+        const upgradedSecret = await hashScryptSecret(secret);
+        try {
+          // Compare-and-swap so concurrent legacy logins converge on one
+          // upgraded scrypt hash instead of invalidating each other's cookies.
+          const updated = await withWriteRetry(() => prisma.user.updateMany({
+            where: { id: user!.id, secret: user!.secret },
+            data: { secret: upgradedSecret },
+          }));
+          if (updated.count > 0) {
+            user = { ...user, secret: upgradedSecret };
+          } else {
+            const latest = await prisma.user.findUnique({
+              where: { id: user.id },
+              select: { secret: true },
+            });
+            if (latest?.secret) user = { ...user, secret: latest.secret };
+          }
+          setUserSecretCache(user.id, user.secret);
+        } catch {
+          // Best-effort upgrade; keep legacy hash valid if update contends.
+        }
+      }
     }
 
     const clientKnownUpdatedAt = cleanNumber(body.clientKnownUpdatedAt, 0);
@@ -260,10 +381,10 @@ export async function POST(request: NextRequest) {
     // walk unbounded arrays.
     const clientSessions = (Array.isArray(body.sessions) ? body.sessions : []).slice(0, CHAT_SYNC_SESSION_LIMIT);
     const clientTombstones = (Array.isArray(body.tombstones) ? body.tombstones : []).slice(0, CHAT_SYNC_TOMBSTONE_LIMIT);
-    // Set inside the transaction when the processed-entity budget (or a
-    // storage cap) runs out; surfaced on the response so the client knows to
-    // re-sync the remainder.
-    let requestTruncated = false;
+    // Separate transient per-request entity-budget truncation (re-syncable,
+    // holds cursor) from persistent storage-cap rejection (must not freeze cursor).
+    let budgetTruncated = false;
+    let quotaExceeded = false;
     // Tombstones accepted for rows that no longer exist still need an echo so
     // the client can acknowledge them — otherwise they stay dirty and are
     // re-pushed on every sync forever.
@@ -289,10 +410,11 @@ export async function POST(request: NextRequest) {
       committedStamp = writeMs;
       // Per-attempt budget: retried transactions re-scan from scratch.
       let processedEntities = 0;
-      requestTruncated = false;
+      budgetTruncated = false;
+      quotaExceeded = false;
       const takeEntity = () => {
         if (processedEntities >= CHAT_SYNC_MAX_PROCESSED_ENTITIES) {
-          requestTruncated = true;
+          budgetTruncated = true;
           return false;
         }
         processedEntities += 1;
@@ -373,6 +495,11 @@ export async function POST(request: NextRequest) {
         }
       }
 
+      // Count active sessions once after tombstones have run, tracking live
+      // increments in memory to avoid O(N) COUNT queries inside the transaction.
+      let liveSessionCount: number | null = null;
+      const liveMessageCountBySession = new Map<string, number>();
+
       sessionLoop: for (const value of clientSessions) {
         const rawSession = asRecord(value);
         if (!rawSession) continue;
@@ -398,18 +525,19 @@ export async function POST(request: NextRequest) {
             updatedAt: true,
             clientStamp: true,
             deletedAt: true,
+            title: true,
             titleSource: true,
           },
         });
         if (existingSession && existingSession.userId !== user.id) continue;
-        // A session tombstoned since the client's cursor stays deleted —
-        // unless this push carries a strictly newer client stamp, which means
-        // the user recreated it after deleting (LWW lets the upsert win).
-        if (existingSession?.deletedAt
-          && existingSession.updatedAt > responseDate
-          && entityStamp(rawSession, maxClientStamp) <= existingSession.deletedAt.getTime()) continue;
 
         const sessionStamp = entityStamp(rawSession, maxClientStamp);
+        // A deleted session stays deleted unless this push carries a strictly
+        // newer client stamp (delete wins ties).
+        if (existingSession?.deletedAt && sessionStamp <= (rowClientStamp(existingSession) ?? existingSession.deletedAt.getTime())) {
+          continue;
+        }
+
         const sessionChanged = shouldAcceptClientEntity(
           rawSession,
           responseStamp,
@@ -420,15 +548,13 @@ export async function POST(request: NextRequest) {
         // (a slow-clock client's stamps can sit below the server cursor).
         if (!sessionChanged && rawMessages.length === 0) continue;
 
+        let sessionIsLive = !existingSession?.deletedAt;
         if (!existingSession) {
-          const sessionCount = await tx.session.count({
-            where: { userId: user.id, deletedAt: null },
-          });
-          // Skip rather than abort the transaction: tombstones already ran, so
-          // a delete-heavy payload still frees capacity, and the skipped entity
-          // stays dirty client-side for a later retry.
-          if (sessionCount >= CHAT_SYNC_SESSION_LIMIT) {
-            requestTruncated = true;
+          if (liveSessionCount === null) {
+            liveSessionCount = await tx.session.count({ where: { userId: user.id, deletedAt: null } });
+          }
+          if (liveSessionCount >= CHAT_SYNC_SESSION_LIMIT) {
+            quotaExceeded = true;
             continue;
           }
           await tx.session.upsert({
@@ -436,19 +562,41 @@ export async function POST(request: NextRequest) {
             update: {},
             create: { id: sessionId, userId: user.id, title, titleSource, createdAt, updatedAt: writeStamp, clientStamp: sessionStamp },
           });
+          liveSessionCount += 1;
+          sessionIsLive = true;
           touchedSessionIds.add(sessionId);
         } else if (sessionChanged) {
-          const protectsManualTitle = existingSession.updatedAt > responseDate
-            && existingSession.titleSource === 'manual'
-            && titleSource !== 'manual';
-          if (!protectsManualTitle) {
-            await tx.session.update({
-              where: { id: sessionId },
-              data: { title, titleSource, deletedAt: null, updatedAt: writeStamp, clientStamp: sessionStamp },
-            });
-            touchedSessionIds.add(sessionId);
+          // Resurrecting a soft-deleted session must still obey the 200-session cap.
+          if (existingSession.deletedAt) {
+            if (liveSessionCount === null) {
+              liveSessionCount = await tx.session.count({ where: { userId: user.id, deletedAt: null } });
+            }
+            if (liveSessionCount >= CHAT_SYNC_SESSION_LIMIT) {
+              quotaExceeded = true;
+              continue;
+            }
           }
+          // Always protect a manual title against non-manual overwrites
+          // (regardless of responseDate), while still allowing resurrection
+          // (`deletedAt: null`) and stamp advancement to commit.
+          const preservesManualTitle = existingSession.titleSource === 'manual' && titleSource !== 'manual';
+          await tx.session.update({
+            where: { id: sessionId },
+            data: {
+              title: preservesManualTitle ? existingSession.title : title,
+              titleSource: preservesManualTitle ? existingSession.titleSource : titleSource,
+              deletedAt: null,
+              updatedAt: writeStamp,
+              clientStamp: sessionStamp,
+            },
+          });
+          if (existingSession.deletedAt && liveSessionCount !== null) liveSessionCount += 1;
+          sessionIsLive = true;
+          touchedSessionIds.add(sessionId);
         }
+
+        // Never insert messages into a session that remains soft-deleted.
+        if (!sessionIsLive) continue;
 
         for (const rawMsg of rawMessages) {
           if (!takeEntity()) break sessionLoop;
@@ -461,6 +609,7 @@ export async function POST(request: NextRequest) {
               sessionId: true,
               updatedAt: true,
               clientStamp: true,
+              deletedAt: true,
               session: { select: { userId: true } },
             },
           });
@@ -468,6 +617,11 @@ export async function POST(request: NextRequest) {
             continue;
           }
           const messageStamp = entityStamp(rawMsg, maxClientStamp);
+          // Delete wins ties: resurrecting a soft-deleted message requires a
+          // strictly newer client stamp than its delete stamp.
+          if (existingMessage?.deletedAt && messageStamp <= (rowClientStamp(existingMessage) ?? existingMessage.deletedAt.getTime())) {
+            continue;
+          }
           if (!shouldAcceptClientEntity(rawMsg, responseStamp, rowClientStamp(existingMessage), maxClientStamp)) {
             continue;
           }
@@ -477,25 +631,53 @@ export async function POST(request: NextRequest) {
           const text = rawString(rawMsg.text);
           const prompt = rawString(rawMsg.prompt);
           const code = rawString(rawMsg.code);
-          const extra = encodeSyncMessageMetadata({
+          const encodedExtra = encodeSyncMessageMetadata({
             ...rawMsg,
             extra: rawString(rawMsg.extra),
             thinking: rawString(rawMsg.thinking),
+            request: sanitizeSyncedRequest(rawMsg.request),
           });
-          const imagesJson = Array.isArray(rawMsg.images) ? JSON.stringify(rawMsg.images.slice(0, 10)) : '[]';
-          const images = imagesJson.length <= CHAT_SYNC_MAX_FIELD_CHARS ? imagesJson : '[]';
+          const extra = encodedExtra.length <= CHAT_SYNC_MAX_FIELD_CHARS
+            ? encodedExtra
+            : encodeSyncMessageMetadata({
+                extra: rawString(rawMsg.extra),
+                thinking: rawString(rawMsg.thinking).slice(0, 64 * 1024),
+                thinkingDone: rawMsg.thinkingDone,
+                editedAt: rawMsg.editedAt,
+              });
+          const images = sanitizeSyncedImages(rawMsg.images);
 
           if (existingMessage) {
-            await tx.message.update({
-              where: { id: msgId },
-              data: { text, prompt, code, extra, images, deletedAt: null, updatedAt: writeStamp, clientStamp: messageStamp },
-            });
+            // Resurrecting a soft-deleted message must still obey the 2000-message cap.
+            if (existingMessage.deletedAt) {
+              let messageCount = liveMessageCountBySession.get(sessionId);
+              if (messageCount === undefined) {
+                messageCount = await tx.message.count({ where: { sessionId, deletedAt: null } });
+                liveMessageCountBySession.set(sessionId, messageCount);
+              }
+              if (messageCount >= CHAT_SYNC_MESSAGE_LIMIT) {
+                quotaExceeded = true;
+                continue;
+              }
+              await tx.message.update({
+                where: { id: msgId },
+                data: { text, prompt, code, extra, images, deletedAt: null, updatedAt: writeStamp, clientStamp: messageStamp },
+              });
+              liveMessageCountBySession.set(sessionId, messageCount + 1);
+            } else {
+              await tx.message.update({
+                where: { id: msgId },
+                data: { text, prompt, code, extra, images, deletedAt: null, updatedAt: writeStamp, clientStamp: messageStamp },
+              });
+            }
           } else {
-            const messageCount = await tx.message.count({
-              where: { sessionId, deletedAt: null },
-            });
+            let messageCount = liveMessageCountBySession.get(sessionId);
+            if (messageCount === undefined) {
+              messageCount = await tx.message.count({ where: { sessionId, deletedAt: null } });
+              liveMessageCountBySession.set(sessionId, messageCount);
+            }
             if (messageCount >= CHAT_SYNC_MESSAGE_LIMIT) {
-              requestTruncated = true;
+              quotaExceeded = true;
               continue;
             }
             await tx.message.upsert({
@@ -515,6 +697,7 @@ export async function POST(request: NextRequest) {
                 clientStamp: messageStamp,
               },
             });
+            liveMessageCountBySession.set(sessionId, messageCount + 1);
           }
           touchedSessionIds.add(sessionId);
         }
@@ -533,67 +716,97 @@ export async function POST(request: NextRequest) {
       });
     }, CHAT_SYNC_TX_OPTIONS));
 
-    const updatedSessions = await withWriteRetry(() => prisma.session.findMany({
-      where: {
-        userId: user.id,
-        // gte (not gt) so rows sharing the client's known millisecond are not
-        // missed; the client merges by id so re-sends are deduplicated.
-        OR: [
-          { updatedAt: { gte: responseDate } },
-          { messages: { some: { updatedAt: { gte: responseDate } } } },
-        ],
-      },
-      // The response must cover the stored caps (200/2000), not the smaller
-      // client-side display caps, or long histories never converge.
-      include: { messages: { orderBy: { createdAt: 'desc' }, take: CHAT_SYNC_MESSAGE_LIMIT } },
-      orderBy: { updatedAt: 'desc' },
-      take: CHAT_SYNC_SESSION_LIMIT,
-    }));
+    // Query live sessions/messages separately from tombstones so historical
+    // soft-deleted rows can never crowd active history out of the take caps.
+    const [updatedLiveSessions, deletedSessions, deletedMessages] = await withWriteRetry(() => Promise.all([
+      prisma.session.findMany({
+        where: {
+          userId: user.id,
+          deletedAt: null,
+          OR: [
+            { updatedAt: { gte: responseDate } },
+            { messages: { some: { updatedAt: { gte: responseDate } } } },
+          ],
+        },
+        include: {
+          messages: {
+            where: { deletedAt: null },
+            orderBy: { createdAt: 'desc' },
+            take: CHAT_SYNC_MESSAGE_LIMIT,
+          },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: CHAT_SYNC_SESSION_LIMIT,
+      }),
+      prisma.session.findMany({
+        where: {
+          userId: user.id,
+          deletedAt: { not: null },
+          updatedAt: { gte: responseDate },
+        },
+        select: { id: true, deletedAt: true },
+        orderBy: { updatedAt: 'desc' },
+        take: CHAT_SYNC_TOMBSTONE_LIMIT,
+      }),
+      prisma.message.findMany({
+        where: {
+          session: { userId: user.id, deletedAt: null },
+          deletedAt: { not: null },
+          updatedAt: { gte: responseDate },
+        },
+        select: { id: true, sessionId: true, deletedAt: true },
+        orderBy: { updatedAt: 'desc' },
+        take: CHAT_SYNC_TOMBSTONE_LIMIT,
+      }),
+    ]));
 
     const activeSessions = [];
     const newTombstones = [];
 
-    for (const s of updatedSessions) {
+    for (const s of deletedSessions) {
       if (s.deletedAt) {
         newTombstones.push({ type: 'session', id: s.id, deletedAt: s.deletedAt.getTime() });
-      } else {
-        const msgs = [];
-        // take:CHAT_SYNC_MESSAGE_LIMIT above fetched the newest first; flip back to asc.
-        for (const m of [...s.messages].reverse()) {
-          if (m.deletedAt) {
-            newTombstones.push({ type: 'message', id: m.id, sessionId: m.sessionId, deletedAt: m.deletedAt.getTime() });
-          } else {
-            const metadata = decodeSyncMessageMetadata(m.extra);
-            msgs.push({
-              id: m.id,
-              role: m.role,
-              createdAt: m.createdAt.getTime(),
-              // Echoed entity stamps are the client-domain clientStamp, not the
-              // server commit stamp — merge comparisons run against local
-              // client-clock stamps.
-              updatedAt: rowClientStamp(m),
-              text: m.text,
-              prompt: m.prompt,
-              code: m.code,
-              extra: metadata.extra,
-              thinking: metadata.thinking,
-              thinkingDone: metadata.thinkingDone,
-              request: metadata.request,
-              editedAt: metadata.editedAt,
-              images: parseImages(m.images),
-            });
-          }
-        }
+      }
+    }
+    for (const m of deletedMessages) {
+      if (m.deletedAt) {
+        newTombstones.push({ type: 'message', id: m.id, sessionId: m.sessionId, deletedAt: m.deletedAt.getTime() });
+      }
+    }
 
-        activeSessions.push({
-          id: s.id,
-          title: s.title,
-          titleSource: s.titleSource,
-          createdAt: s.createdAt.getTime(),
-          updatedAt: rowClientStamp(s),
-          messages: msgs.slice(-CHAT_SYNC_MESSAGE_LIMIT),
+    for (const s of updatedLiveSessions) {
+      const msgs = [];
+      // take:CHAT_SYNC_MESSAGE_LIMIT above fetched the newest first; flip back to asc.
+      for (const m of [...s.messages].reverse()) {
+        const metadata = decodeSyncMessageMetadata(m.extra);
+        msgs.push({
+          id: m.id,
+          role: m.role,
+          createdAt: m.createdAt.getTime(),
+          // Echoed entity stamps are the client-domain clientStamp, not the
+          // server commit stamp — merge comparisons run against local
+          // client-clock stamps.
+          updatedAt: rowClientStamp(m),
+          text: m.text,
+          prompt: m.prompt,
+          code: m.code,
+          extra: metadata.extra,
+          thinking: metadata.thinking,
+          thinkingDone: metadata.thinkingDone,
+          request: metadata.request,
+          editedAt: metadata.editedAt,
+          images: parseImages(m.images),
         });
       }
+
+      activeSessions.push({
+        id: s.id,
+        title: s.title,
+        titleSource: s.titleSource,
+        createdAt: s.createdAt.getTime(),
+        updatedAt: rowClientStamp(s),
+        messages: msgs.slice(-CHAT_SYNC_MESSAGE_LIMIT),
+      });
     }
 
     // Acknowledged tombstones for rows that no longer exist; the client drops
@@ -626,18 +839,18 @@ export async function POST(request: NextRequest) {
 
     const response = NextResponse.json({
       ok: true,
-      // Truncated merges must NOT advance the client cursor: unprocessed
-      // entities sit below the new stamp and would never be re-sent. Hold the
-      // cursor at the inbound value so the next incremental pass retries them.
-      updatedAt: requestTruncated ? responseStamp : (committedStamp || now.getTime()),
+      // Only per-request entity-budget truncation holds the cursor (the client
+      // can make progress by re-syncing); hitting the persistent 200/2000 quota
+      // advances the cursor so future syncs don't re-pull everything forever.
+      updatedAt: budgetTruncated ? responseStamp : (committedStamp || now.getTime()),
+      serverNow: Date.now(),
       sessions: activeSessions,
       tombstones: newTombstones,
       activeSessionId: cleanString(body.activeSessionId),
-      username,
+      username: user.username,
       assetMigrationWarning: assetMigrationWarning || undefined,
-      // True when the processed-entity budget stopped the merge early; the
-      // client re-syncs the remainder on its next incremental pass.
-      truncated: requestTruncated,
+      truncated: budgetTruncated,
+      quotaExceeded: quotaExceeded || undefined,
     });
     setChatAssetSession(response, userAssetSession, request);
     return response;

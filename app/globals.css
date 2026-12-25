@@ -72,21 +72,25 @@
 /* "has a real keyboard" — kbd hints only on precise-pointer devices */
 @custom-variant keyboard (@media (any-hover: hover) and (any-pointer: fine));
 
-/* Invisible hit-area expanders for tiny icon buttons (::before bleeds outward) */
+/* Invisible hit-area expanders for tiny icon buttons (::before bleeds outward).
+   Use custom properties defaulting to 0px so single-axis hit-x-* or hit-y-*
+   still spans the full box instead of collapsing the other axis to 0px. */
 @utility hit-x-* {
   position: relative;
+  --hit-x: calc(var(--spacing) * --value(integer) * -1);
   &::before {
     content: "";
     position: absolute;
-    inset-inline: calc(var(--spacing) * --value(integer) * -1);
+    inset: var(--hit-y, 0px) var(--hit-x, 0px);
   }
 }
 @utility hit-y-* {
   position: relative;
+  --hit-y: calc(var(--spacing) * --value(integer) * -1);
   &::before {
     content: "";
     position: absolute;
-    inset-block: calc(var(--spacing) * --value(integer) * -1);
+    inset: var(--hit-y, 0px) var(--hit-x, 0px);
   }
 }
 
@@ -118,7 +122,6 @@
   }
 
   body {
-    height: 100svh;
     overflow: hidden;
     overscroll-behavior: none;
     display: flex;
@@ -200,17 +203,21 @@
   outline-offset: -2px;
   box-shadow: inset 0 0 0 2px var(--color-theme-fg);
 }
-/* Inverted (bg-theme-fg) controls would eat the fg ring — draw it in bg
-   instead so focus stays visible on e.g. + 新建聊天 / 发送 / 保存. */
+/* Inverted (bg-theme-fg) controls AND controls nested inside an inverted
+   container (e.g. user-bubble inline edit buttons/textarea) would eat the fg
+   ring — draw it in bg instead so keyboard focus stays visible. */
 :where(a[href], button, select, summary,
   [tabindex]:not([tabindex="-1"]),
-  [contenteditable=true]:not([contenteditable=false])):where(.bg-theme-fg):focus-visible {
+  [contenteditable=true]:not([contenteditable=false])):where(.bg-theme-fg, .bg-theme-fg *):focus-visible {
   box-shadow: inset 0 0 0 2px var(--color-theme-bg);
 }
 /* inputs ring only after real keyboard use — data-keyboard-focus is set
    on <html> on first Tab, removed on pointerdown (boot script in layout) */
 html[data-keyboard-focus] :where(input:not([type=hidden]), textarea):focus {
   box-shadow: inset 0 0 0 2px var(--color-theme-fg);
+}
+html[data-keyboard-focus] .bg-theme-fg :where(input:not([type=hidden]), textarea):focus {
+  box-shadow: inset 0 0 0 2px var(--color-theme-bg);
 }
 
 /* Scrollbars are invisible everywhere — scrollable regions are signalled

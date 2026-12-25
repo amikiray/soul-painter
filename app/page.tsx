@@ -127,41 +127,65 @@ function HomeInner() {
   } = useRunPrompt();
 
   // Edge-aware scroll fades: mark .scroll-fade-* containers with data-fade-*
-  // only while content is hidden behind that edge, so the mask never greys
-  // content already flush with the boundary.
+  // only while content is hidden behind that edge. Coalesced per animation
+  // frame and diff-checked to avoid layout thrashing on every keystroke/token.
   useEffect(() => {
+    const setAttrIfChanged = (el: Element, name: string, value: string) => {
+      if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+    };
     const update = (el: Element) => {
-      el.setAttribute('data-fade-top', String(el.scrollTop > 2));
-      el.setAttribute('data-fade-bottom', String(el.scrollTop + el.clientHeight < el.scrollHeight - 2));
-      el.setAttribute('data-fade-left', String(el.scrollLeft > 2));
-      el.setAttribute('data-fade-right', String(el.scrollLeft + el.clientWidth < el.scrollWidth - 2));
+      setAttrIfChanged(el, 'data-fade-top', String(el.scrollTop > 2));
+      setAttrIfChanged(el, 'data-fade-bottom', String(el.scrollTop + el.clientHeight < el.scrollHeight - 2));
+      setAttrIfChanged(el, 'data-fade-left', String(el.scrollLeft > 2));
+      setAttrIfChanged(el, 'data-fade-right', String(el.scrollLeft + el.clientWidth < el.scrollWidth - 2));
     };
     const isFadeTarget = (node: EventTarget | null): node is HTMLElement =>
       node instanceof HTMLElement
       && (node.classList.contains('scroll-fade-y') || node.classList.contains('scroll-fade-x'));
     const fadeTargets = () => document.querySelectorAll('.scroll-fade-y, .scroll-fade-x');
-    const updateAll = () => fadeTargets().forEach(update);
+    const observed = new WeakSet<Element>();
+    const resizes = new ResizeObserver(() => scheduleUpdate());
+    const observeAll = () => {
+      fadeTargets().forEach((el) => {
+        if (!observed.has(el)) {
+          observed.add(el);
+          resizes.observe(el);
+        }
+        // Observe content children too so async image loads expanding
+        // scrollHeight trigger fade recalculation.
+        for (const child of Array.from(el.children)) {
+          if (!observed.has(child)) {
+            observed.add(child);
+            resizes.observe(child);
+          }
+        }
+      });
+    };
+    let rafId = 0;
+    const scheduleUpdate = (syncObservers = false) => {
+      if (syncObservers) observeAll();
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        fadeTargets().forEach(update);
+      });
+    };
     const onScroll = (event: Event) => {
       if (isFadeTarget(event.target)) update(event.target);
     };
+    const onResize = () => scheduleUpdate();
     document.addEventListener('scroll', onScroll, { capture: true, passive: true });
-    const resizes = new ResizeObserver(updateAll);
-    const mutations = new MutationObserver(() => {
-      updateAll();
-      // Newly mounted containers (menus, modals) must join the observation
-      // set; scrollHeight changes without DOM edits (sidebar resizes, window
-      // resizes) are caught by observing each target element itself.
-      fadeTargets().forEach((el) => resizes.observe(el));
-    });
-    mutations.observe(document.body, { subtree: true, childList: true, characterData: true });
-    window.addEventListener('resize', updateAll);
-    updateAll();
-    fadeTargets().forEach((el) => resizes.observe(el));
+    const mutations = new MutationObserver(() => scheduleUpdate(true));
+    mutations.observe(document.body, { subtree: true, childList: true });
+    window.addEventListener('resize', onResize);
+    observeAll();
+    fadeTargets().forEach(update);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       document.removeEventListener('scroll', onScroll, { capture: true });
       mutations.disconnect();
       resizes.disconnect();
-      window.removeEventListener('resize', updateAll);
+      window.removeEventListener('resize', onResize);
     };
   }, []);
 
@@ -218,14 +242,14 @@ function HomeInner() {
               onEditMessage={handleEditMessage}
               pendingMessageId={pendingRegenerateMessageId}
             />
-            <div className="lg:hidden"><ImageGrid layout="strip" /></div>
+            {!isDesktopMedia && <ImageGrid layout="strip" />}
             <ChatInput
               onSend={handleSend}
               isLoading={isLoading}
               onCancel={handleCancel}
             />
           </div>
-          <div className="hidden lg:flex"><ImageGrid layout="sidebar" /></div>
+          {isDesktopMedia && <div className="flex"><ImageGrid layout="sidebar" /></div>}
         </div>
         {editingIndex >= 0 && (
           <ErrorBoundary compact><ImageEditor onClose={() => closeEditor()} /></ErrorBoundary>

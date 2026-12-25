@@ -55,4 +55,19 @@ describe('extractImage', () => {
       dataUrl: `data:image/png;base64,${payload}`,
     });
   });
+
+  it('does not glue trailing prose onto an unpadded inline data URL', () => {
+    const unpadded = 'iVBORw0KGgoAAAA'; // 15 chars, valid unpadded PNG prefix
+    const content = `Here it is: data:image/png;base64,${unpadded} Hope you like it!`;
+    expect(extractImage({ choices: [{ message: { content } }] })).toEqual({
+      dataUrl: `data:image/png;base64,${unpadded}`,
+    });
+  });
+
+  it('normalizes data: URIs in data[i].url to dataUrl and rejects javascript: URLs', () => {
+    expect(extractImage({ data: [{ url: `data:image/png;base64,${PNG_B64}` }] })).toEqual({
+      dataUrl: `data:image/png;base64,${PNG_B64}`,
+    });
+    expect(extractImage({ data: [{ url: 'javascript:alert(1)' }] })).toBeNull();
+  });
 });

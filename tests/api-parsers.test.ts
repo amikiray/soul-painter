@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { extractModelGateMessage, isRecord, stringifyTextContent, parseErrorDetail, extractChatResponseParts, buildChatMessages, CHAT_HISTORY_BUDGET } from '@/lib/api-parsers';
+import { isRetryableRequestError } from '@/lib/request-helpers';
+import { USER_ABORT_SENTINEL } from '@/lib/api';
 import type { ChatMessage } from '@/contexts/ChatContext';
 
 function historyMessage(id: string, role: 'user' | 'bot', prompt = '', text = ''): ChatMessage {
@@ -85,13 +87,17 @@ describe('api-parsers', () => {
     expect(out).toEqual([{ role: 'user', content: 'now' }]);
   });
 
-  it('buildChatMessages treats a non-finite contextLimit as zero history turns', () => {
-    // slice(-NaN) === slice(0) would silently keep ALL history otherwise.
+  it('buildChatMessages treats a non-finite or fractional contextLimit safely', () => {
+    // slice(-NaN) and slice(-0.5) both become slice(0), silently keeping ALL history.
     const history = [
       historyMessage('u1', 'user', 'earlier'),
       historyMessage('b1', 'bot', '', 'reply'),
     ];
-    const out = buildChatMessages(history, 'now', '', Number.NaN);
-    expect(out).toEqual([{ role: 'user', content: 'now' }]);
+    expect(buildChatMessages(history, 'now', '', Number.NaN)).toEqual([{ role: 'user', content: 'now' }]);
+    expect(buildChatMessages(history, 'now', '', 0.5)).toEqual([{ role: 'user', content: 'now' }]);
+  });
+
+  it('isRetryableRequestError never retries USER_ABORT_SENTINEL', () => {
+    expect(isRetryableRequestError(new Error(USER_ABORT_SENTINEL))).toBe(false);
   });
 });

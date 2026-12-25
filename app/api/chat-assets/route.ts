@@ -7,6 +7,7 @@ import {
 } from '@/lib/chat-assets';
 import {
   clearChatAssetSession,
+  getAnonymousChatAssetSessionId,
   getChatAssetSession,
   setChatAssetSession,
 } from '@/lib/chat-asset-session';
@@ -38,11 +39,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const contentLength = Number(request.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > CHAT_ASSET_MAX_BODY_BYTES) {
-      return tooLargeResponse();
-    }
-
     const limited = await readLimitedText(request, CHAT_ASSET_MAX_BODY_BYTES);
     if ('tooLarge' in limited) return tooLargeResponse();
     let body: Record<string, unknown> = {};
@@ -105,8 +101,13 @@ export async function DELETE(request: NextRequest) {
   if (!checkRateLimit(`asset-del:${clientIp(request)}`, CHAT_ASSET_DELETE_LIMIT, CHAT_ASSET_DELETE_WINDOW_MS)) {
     return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
   }
-  const session = await getChatAssetSession(request);
-  await clearChatAssets(session.id);
+  // Only delete on-disk files for an existing anonymous session: logged-in
+  // `usr_*` directories back cloud-synced chats across devices, so "Clear
+  // local data" must clear the browser cookie without wiping shared cloud images.
+  const anonymousId = getAnonymousChatAssetSessionId(request);
+  if (anonymousId) {
+    await clearChatAssets(anonymousId);
+  }
   const response = NextResponse.json({ ok: true });
   clearChatAssetSession(response, request);
   return response;

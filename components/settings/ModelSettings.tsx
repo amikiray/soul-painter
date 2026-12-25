@@ -20,7 +20,7 @@ import {
   fieldsetClass,
   legendClass,
   labelClass,
-  inputClass,
+  textareaClass,
   hintClass,
   providerHeadingClass,
   addRowInputClass,
@@ -268,7 +268,7 @@ export default function ModelSettings() {
                     onChange={(e) => updateConfig('systemPrompt', e.target.value)}
                     rows={4}
                     placeholder={t('systemPromptPh')}
-                    className={`${inputClass} resize-y min-h-24`}
+                    className={textareaClass}
                   />
                 </div>
               </div>

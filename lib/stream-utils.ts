@@ -37,7 +37,8 @@ export interface ChatStreamOptions {
 
 export function getStreamEventError(evt: unknown, eventType: string): string | null {
   if (!isRecord(evt)) return eventType === 'error' ? '流式响应返回错误事件' : null;
-  if (!evt.error && eventType !== 'error') return null;
+  const isErrorEvent = Boolean(evt.error) || eventType === 'error' || evt.type === 'error';
+  if (!isErrorEvent) return null;
 
   if (isRecord(evt.error)) {
     const message = typeof evt.error.message === 'string' ? evt.error.message : '';
@@ -94,35 +95,33 @@ export async function processChatStream(
   let structuredThinkingDone = true;
   const minEmitIntervalMs = Math.max(0, options?.minEmitIntervalMs ?? CHAT_STREAM_EMIT_INTERVAL_MS);
   let lastEmitAt = 0;
-  let pendingParts: ChatContentParts | null = null;
+  let dirty = false;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let malformedEvents = 0;
+  let streamEnded = false;
 
   const cancelReader = () => {
     void reader.cancel().catch(() => {});
   };
   signal?.addEventListener('abort', cancelReader, { once: true });
 
-  const emitNow = (parts: ChatContentParts) => {
-    lastEmitAt = Date.now();
-    onDelta(parts);
-  };
-
+  // Compose parts lazily on actual throttled emission rather than every token
+  // so long responses do not trigger O(N^2) regex scans across fullText.
   const emitLatest = () => {
-    if (!pendingParts) return;
-    const nextParts = pendingParts;
-    pendingParts = null;
-    emitNow(nextParts);
+    if (!dirty) return;
+    dirty = false;
+    lastEmitAt = Date.now();
+    onDelta(composeChatContentParts(fullText, thinkingText, structuredThinkingDone));
   };
 
-  const scheduleDelta = (parts: ChatContentParts) => {
+  const scheduleDelta = () => {
+    dirty = true;
     if (minEmitIntervalMs <= 0) {
-      emitNow(parts);
+      emitLatest();
       return;
     }
 
     const now = Date.now();
-    pendingParts = parts;
     if (lastEmitAt === 0 || now - lastEmitAt >= minEmitIntervalMs) {
       if (pendingTimer) {
         clearTimeout(pendingTimer);
@@ -140,11 +139,15 @@ export async function processChatStream(
     }
   };
 
-  const flushDelta = () => {
+  const clearPendingTimer = () => {
     if (pendingTimer) {
       clearTimeout(pendingTimer);
       pendingTimer = null;
     }
+  };
+
+  const flushDelta = () => {
+    clearPendingTimer();
     emitLatest();
   };
 
@@ -162,7 +165,8 @@ export async function processChatStream(
     }
 
     const data = dataLines.join('\n');
-    if (data === '[DONE]' || eventType === 'message_stop') return true;
+    const trimmedData = data.trim();
+    if (trimmedData === '[DONE]' || eventType === 'message_stop') return true;
     if (!data) return false;
 
     try {
@@ -173,6 +177,7 @@ export async function processChatStream(
       malformedEvents = 0;
       const eventError = getStreamEventError(evt, eventType);
       if (eventError) throw new Error(eventError);
+      if (format === 'claude' && isRecord(evt) && evt.type === 'message_stop') return true;
 
       const delta = format === 'claude'
         ? extractClaudeStreamDelta(evt)
@@ -187,7 +192,7 @@ export async function processChatStream(
         fullText += delta.text;
       }
       if (delta.text || delta.thinking) {
-        scheduleDelta(composeChatContentParts(fullText, thinkingText, structuredThinkingDone));
+        scheduleDelta();
       }
       if (fullText.length >= CHAT_STREAM_MAX_ACCUMULATED_CHARS
         || thinkingText.length >= CHAT_STREAM_MAX_ACCUMULATED_CHARS) {
@@ -212,15 +217,18 @@ export async function processChatStream(
     return false;
   };
 
+  let completed = false;
   try {
     while (true) {
       if (signal?.aborted) {
-        await reader.cancel().catch(() => {});
         throw new Error(USER_ABORT_SENTINEL);
       }
       const { done, value } = await reader.read();
       if (signal?.aborted) throw new Error(USER_ABORT_SENTINEL);
-      if (done) break;
+      if (done) {
+        streamEnded = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       if (buffer.length > CHAT_STREAM_MAX_BLOCK_BUFFER_CHARS) {
         throw new Error('流式响应数据格式错误');
@@ -231,6 +239,7 @@ export async function processChatStream(
 
       for (const block of blocks) {
         if (processBlock(block)) {
+          completed = true;
           flushDelta();
           return composeChatContentParts(fullText, thinkingText, true);
         }
@@ -239,14 +248,19 @@ export async function processChatStream(
 
     const tail = decoder.decode();
     if (tail) buffer += tail;
-    if (buffer.trim() && processBlock(buffer)) {
-      flushDelta();
-      return composeChatContentParts(fullText, thinkingText, true);
+    if (buffer.trim()) {
+      processBlock(buffer);
     }
-  } finally {
+    completed = true;
     flushDelta();
+    return composeChatContentParts(fullText, thinkingText, true);
+  } finally {
+    clearPendingTimer();
+    if (!completed) dirty = false;
     signal?.removeEventListener('abort', cancelReader);
+    if (!streamEnded) {
+      await reader.cancel().catch(() => {});
+    }
+    try { reader.releaseLock(); } catch { /* already released */ }
   }
-  return composeChatContentParts(fullText, thinkingText, true);
 }
-

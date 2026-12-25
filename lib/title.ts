@@ -56,11 +56,12 @@ function cleanTitleCandidate(value: string) {
 
 function looksLikeReasoning(value: string) {
   const lower = value.toLowerCase();
-  return /^(creating|create|summariz|thinking|analysis|reasoning|need to|we need|i need|the user|assistant|user)\b/.test(lower)
+  return /^(creating a (?:concise|short|chat)|summariz(?:ing|e)|thinking|analysis[:：\s]|reasoning|need to|we need|i need|the user|assistant:|user:)/.test(lower)
     || lower.includes('return only')
     || lower.includes('no quotes')
     || lower.includes('under 12')
-    || lower.includes('concise chinese chat title');
+    || lower.includes('concise chinese chat title')
+    || lower.includes('concise english chat title');
 }
 
 function splitTitleGraphemes(value: string): string[] {

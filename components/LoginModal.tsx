@@ -3,8 +3,9 @@
 import React, { useState } from 'react';
 import { useChat } from '@/contexts/ChatContext';
 import { useI18n } from '@/contexts/I18nContext';
-import { translateServerMessage } from '@/lib/i18n';
+import { translateServerMessage, type MsgKey } from '@/lib/i18n';
 import { resetChatAssetResolveCache } from '@/lib/chat-asset-client';
+import { readSessionSyncAuth } from '@/lib/storage/chat-store';
 import { CHAT_SYNC_AUTH_STORAGE_KEY, CHAT_SYNC_SESSION_AUTH_STORAGE_KEY } from '@/lib/constants';
 import { useWindowDrag } from '@/hooks/useWindowDrag';
 import Modal from './Modal';
@@ -19,6 +20,19 @@ interface StoredSyncAuth {
   username: string;
   syncedAt?: number;
 }
+
+type LoginStatusKey =
+  | 'loginStatusAutoSync'
+  | 'loginStatusSlotFound'
+  | 'loginStatusReady'
+  | 'loginStatusFillForm'
+  | 'loginStatusConnecting'
+  | 'loginStatusWarning'
+  | 'loginStatusComplete'
+  | 'loginStatusQueued'
+  | 'loginStatusAuthFailed'
+  | 'loginStatusSyncFailed'
+  | 'loginStatusSignedOut';
 
 function readStoredAuth(): StoredSyncAuth | null {
   if (typeof window === 'undefined') return null;
@@ -36,34 +50,26 @@ function readStoredAuth(): StoredSyncAuth | null {
   }
 }
 
-function readSessionAuth(username: string): { secret: string; syncedAt?: number } | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const parsed = JSON.parse(sessionStorage.getItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY) || 'null');
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (typeof parsed.username !== 'string' || parsed.username !== username) return null;
-    const secret = typeof parsed.secret === 'string' ? parsed.secret : '';
-    if (!secret) return null;
-    return {
-      secret,
-      syncedAt: typeof parsed.syncedAt === 'number' ? parsed.syncedAt : undefined,
-    };
-  } catch {
-    return null;
-  }
+function readInitialSessionAuth(username: string): { secret: string; syncedAt?: number } | null {
+  if (typeof window === 'undefined' || !username) return null;
+  const auth = readSessionSyncAuth();
+  if (!auth || auth.username.toLowerCase() !== username.toLowerCase()) return null;
+  return { secret: auth.secret, syncedAt: auth.clientKnownUpdatedAt };
 }
 
-function formatSyncTime(value: number | undefined, lang: 'zh' | 'en') {
-  if (!value) return 'NO DATA';
+function formatSyncTime(value: number | undefined, lang: 'zh' | 'en', t: (key: MsgKey) => string) {
+  if (!value) return t('loginNoData');
   try {
     return new Date(value).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');
   } catch {
-    return 'UNKNOWN';
+    return t('loginUnknown');
   }
 }
 
-function loginStatusColor(message: string) {
-  return message === 'AUTH FAILED' ? 'text-error' : 'text-theme-fg';
+function loginStatusColor(status: LoginStatusKey) {
+  return status === 'loginStatusAuthFailed' || status === 'loginStatusSyncFailed' || status === 'loginStatusFillForm'
+    ? 'text-error'
+    : 'text-theme-fg';
 }
 
 function clearAssetSessionCookie() {
@@ -82,11 +88,13 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
   const { lang, t } = useI18n();
   const { dragStyle, onTitlePointerDown } = useWindowDrag();
   const [initialAuth] = useState(readStoredAuth);
-  const [initialSessionAuth] = useState(() => readSessionAuth(initialAuth?.username || ''));
+  const [initialSessionAuth] = useState(() => readInitialSessionAuth(initialAuth?.username || ''));
   const [username, setUsername] = useState(initialAuth?.username || '');
   const [secret, setSecret] = useState(initialSessionAuth?.secret || '');
   const [syncedAt, setSyncedAt] = useState<number | undefined>(initialSessionAuth?.syncedAt || initialAuth?.syncedAt);
-  const [message, setMessage] = useState(initialSessionAuth ? 'AUTO SYNC ON' : initialAuth ? 'SAVE SLOT FOUND' : 'READY');
+  const [statusKey, setStatusKey] = useState<LoginStatusKey>(
+    initialSessionAuth ? 'loginStatusAutoSync' : initialAuth ? 'loginStatusSlotFound' : 'loginStatusReady',
+  );
   const [syncing, setSyncing] = useState(false);
 
   if (!open) return null;
@@ -95,38 +103,44 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
     const cleanUsername = username.trim();
     const cleanSecret = secret.trim();
     if (!cleanUsername || cleanSecret.length < 4) {
-      setMessage('FILL FORM');
+      setStatusKey('loginStatusFillForm');
       return;
     }
 
     setSyncing(true);
-    setMessage('CONNECTING...');
+    setStatusKey('loginStatusConnecting');
     try {
       // The stored cursor only applies to the account it was synced under —
-      // logging into a different account must pull from 0 or that account's
-      // older history is skipped entirely. Usernames are normalized to
-      // lowercase server-side, so compare case-insensitively.
+      // compare case-insensitively so mixed-case legacy usernames don't reset.
       const storedUsername = readStoredAuth()?.username;
-      const clientKnownUpdatedAt = storedUsername === cleanUsername.toLowerCase() ? syncedAt || 0 : 0;
+      const clientKnownUpdatedAt = storedUsername?.toLowerCase() === cleanUsername.toLowerCase()
+        ? syncedAt || 0
+        : 0;
       const result = await syncChatHistory({ username: cleanUsername, secret: cleanSecret, clientKnownUpdatedAt });
       const nextSyncedAt = result.applied ? result.updatedAt ?? Date.now() : syncedAt;
       const syncedUsername = result.username || cleanUsername;
-      // Not applied means a local mutation raced the merge: storing a cursor
-      // here would pair this account with another account's sync position.
       if (result.applied) {
-        localStorage.setItem(CHAT_SYNC_AUTH_STORAGE_KEY, JSON.stringify({
-          username: syncedUsername,
-          syncedAt: nextSyncedAt,
-        }));
+        try {
+          localStorage.setItem(CHAT_SYNC_AUTH_STORAGE_KEY, JSON.stringify({
+            username: syncedUsername,
+            syncedAt: nextSyncedAt,
+          }));
+        } catch { /* ignore restricted storage */ }
       }
-      sessionStorage.setItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY, JSON.stringify({
-        username: syncedUsername,
-        secret: cleanSecret,
-        ...(result.applied ? { syncedAt: nextSyncedAt } : {}),
-      }));
+      try {
+        sessionStorage.setItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY, JSON.stringify({
+          username: syncedUsername,
+          secret: cleanSecret,
+          ...(result.applied ? { syncedAt: nextSyncedAt } : {}),
+        }));
+      } catch { /* ignore restricted storage */ }
       if (result.applied) setSyncedAt(nextSyncedAt);
       onAuthChange?.(syncedUsername);
-      setMessage(result.assetMigrationWarning ? 'SYNC WARNING' : result.applied ? 'SYNC COMPLETE' : 'SYNC QUEUED');
+      setStatusKey(
+        result.assetMigrationWarning
+          ? 'loginStatusWarning'
+          : result.applied ? 'loginStatusComplete' : 'loginStatusQueued',
+      );
       setStatus(
         result.assetMigrationWarning
           ? translateServerMessage(lang, result.assetMigrationWarning)
@@ -139,12 +153,12 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
       const authRejected = syncError.status === 401 || syncError.status === 409;
       if (authRejected) {
         clearAssetSessionCookie();
-        localStorage.removeItem(CHAT_SYNC_AUTH_STORAGE_KEY);
-        sessionStorage.removeItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY);
+        try { localStorage.removeItem(CHAT_SYNC_AUTH_STORAGE_KEY); } catch { /* ignore */ }
+        try { sessionStorage.removeItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY); } catch { /* ignore */ }
         setSyncedAt(undefined);
         onAuthChange?.('');
       }
-      setMessage(authRejected ? 'AUTH FAILED' : 'SYNC FAILED');
+      setStatusKey(authRejected ? 'loginStatusAuthFailed' : 'loginStatusSyncFailed');
       setStatus(translateServerMessage(lang, text), 'err');
     } finally {
       setSyncing(false);
@@ -153,12 +167,12 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
 
   const logout = () => {
     clearAssetSessionCookie();
-    localStorage.removeItem(CHAT_SYNC_AUTH_STORAGE_KEY);
-    sessionStorage.removeItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY);
+    try { localStorage.removeItem(CHAT_SYNC_AUTH_STORAGE_KEY); } catch { /* ignore */ }
+    try { sessionStorage.removeItem(CHAT_SYNC_SESSION_AUTH_STORAGE_KEY); } catch { /* ignore */ }
     setSecret('');
     setSyncedAt(undefined);
     onAuthChange?.('');
-    setMessage('SIGNED OUT');
+    setStatusKey('loginStatusSignedOut');
     setStatus(t('loggedOut'), 'warn');
   };
 
@@ -168,14 +182,14 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
       onClose={onClose}
       ariaLabel={t('syncLoginTitle')}
       backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-12 backdrop-blur-xs"
-      panelClassName="w-full max-w-md bg-theme-bg font-mono text-body-14 text-theme-fg ring-1 ring-theme-fg/30"
+      panelClassName="flex max-h-full w-full max-w-md flex-col bg-theme-bg font-mono text-body-14 text-theme-fg ring-1 ring-theme-fg/30"
       panelStyle={dragStyle}
     >
       {/* window title bar — drag handle */}
       <div
         className="flex h-26 shrink-0 cursor-grab touch-none items-center justify-between gap-4 border-b border-theme-fg/30 px-8"
         onPointerDown={onTitlePointerDown}
-            title={t('dragMoveReset')}
+        title={t('dragMoveReset')}
       >
         <span className="truncate">~/sync</span>
         <button
@@ -190,7 +204,7 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
       </div>
 
       <form
-        className="space-y-16 p-12"
+        className="min-h-0 flex-1 space-y-16 overflow-y-auto p-12"
         onKeyDown={(event) => {
           // Block implicit form submission while an IME composition is active.
           if (event.nativeEvent.isComposing && event.key === 'Enter') event.preventDefault();
@@ -200,10 +214,10 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
           void syncHistory();
         }}
       >
-          <div className={`bg-theme-fg/10 p-8 ring-1 ring-theme-fg/30 ${loginStatusColor(message)}`}>
+          <div className={`bg-theme-fg/10 p-8 ring-1 ring-theme-fg/30 ${loginStatusColor(statusKey)}`}>
             <div className="px-8 py-4 font-mono text-body-10 uppercase ring-1 ring-theme-fg/50">
-              <div>CHAT SYNC: READY</div>
-              <div className="truncate">STATUS: {message.toUpperCase()}</div>
+              <div>{t('loginHeaderReady')}</div>
+              <div className="truncate">{t('loginStatusLabel')}: {t(statusKey)}</div>
             </div>
           </div>
           <p className="text-body-10 text-theme-dim">
@@ -238,8 +252,8 @@ export default function LoginModal({ open, onClose, onAuthChange }: LoginModalPr
           </div>
 
           <div className="flex items-center justify-between gap-8 border-y border-theme-fg/30 py-8 text-body-10 uppercase">
-            <span className="text-theme-muted">LAST SYNC</span>
-            <span className="text-theme-fg">{formatSyncTime(syncedAt, lang)}</span>
+            <span className="text-theme-muted">{t('loginLastSync')}</span>
+            <span className="text-theme-fg">{formatSyncTime(syncedAt, lang, t)}</span>
           </div>
 
           <div className="grid grid-cols-2 gap-8">

@@ -175,13 +175,14 @@ export function normalizeStoredSession(value: unknown): ChatSession | null {
   const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now();
   const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt;
   const messages = normalizeStoredMessages(raw.messages, updatedAt);
+  const title = normalizeSessionTitle(raw.title, sessionTitleFromMessages(messages));
 
   return {
     id,
-    title: normalizeSessionTitle(raw.title, sessionTitleFromMessages(messages)),
+    title,
     titleSource: raw.titleSource === 'generated' || raw.titleSource === 'manual' || raw.titleSource === 'auto'
       ? raw.titleSource
-      : inferTitleSource(normalizeSessionTitle(raw.title, sessionTitleFromMessages(messages)), messages),
+      : inferTitleSource(title, messages),
     messages,
     createdAt,
     updatedAt,
@@ -189,7 +190,7 @@ export function normalizeStoredSession(value: unknown): ChatSession | null {
   };
 }
 
-export function normalizeStoredSessions(value: unknown): ChatSession[] {
+export function normalizeStoredSessions(value: unknown, maxSessions = CHAT_SESSIONS_MAX): ChatSession[] {
   if (!Array.isArray(value)) return [];
 
   const seen = new Set<string>();
@@ -199,7 +200,7 @@ export function normalizeStoredSessions(value: unknown): ChatSession[] {
     if (!session || seen.has(session.id)) continue;
     seen.add(session.id);
     sessions.push(session);
-    if (sessions.length >= CHAT_SESSIONS_MAX) break;
+    if (sessions.length >= maxSessions) break;
   }
   return sessions;
 }

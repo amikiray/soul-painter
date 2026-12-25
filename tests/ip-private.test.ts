@@ -91,8 +91,19 @@ describe('ipIsPrivate', () => {
     expect(ipIsPrivate('2002:0808:0808::')).toBe(false);
   });
 
-  it('blocks IPv6 discard-only, benchmarking and documentation ranges', () => {
-    for (const ip of ['100::1', '2001:2::1', '2001:db8::1']) {
+  it('blocks IPv6 discard-only, benchmarking, SIIT v4-translated, ORCHID, SRv6 and documentation ranges', () => {
+    for (const ip of [
+      '100::1',
+      '2001:2::1',
+      '2001:db8::1',
+      '::ffff:0:127.0.0.1',
+      '::ffff:0:7f00:1',
+      '::ffff:0:169.254.169.254',
+      '2001:10::1',
+      '2001:20::1',
+      '3fff::1',
+      '5f00::1',
+    ]) {
       expect(ipIsPrivate(ip), ip).toBe(true);
     }
   });
@@ -119,7 +130,7 @@ describe('parseIPv6ToBytes', () => {
   });
 
   it('rejects malformed addresses', () => {
-    for (const value of [':::', '1::2::3', '12345::', '::ffff:999.1.1.1', 'gg::1', '1.2.3.4']) {
+    for (const value of [':::', '1::2::3', '12345::', '::ffff:999.1.1.1', 'gg::1', '1.2.3.4', '1:2:3:4::5:6:7:8']) {
       expect(parseIPv6ToBytes(value), value).toBeNull();
     }
   });

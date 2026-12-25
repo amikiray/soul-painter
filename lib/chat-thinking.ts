@@ -24,29 +24,39 @@ export function splitThinkTaggedContent(value: string): ChatContentParts {
 
   const textParts: string[] = [];
   const thinkingParts: string[] = [];
-  const tagRe = new RegExp(`</?(?:${REASONING_TAG_NAMES.join('|')})\\b[^>]*>`, 'gi');
+  const tagRe = new RegExp(`<(/?)(${REASONING_TAG_NAMES.join('|')})\\b[^>]*>`, 'gi');
   let cursor = 0;
-  let inThinking = false;
+  let activeTag: string | null = null;
   let sawThinking = false;
   let match: RegExpExecArray | null;
 
   while ((match = tagRe.exec(value)) !== null) {
     const segment = value.slice(cursor, match.index);
-    if (inThinking) thinkingParts.push(segment);
+    if (activeTag) thinkingParts.push(segment);
     else textParts.push(segment);
 
-    const tag = match[0].toLowerCase();
-    if (tag.startsWith('</')) {
-      inThinking = false;
-    } else {
+    const fullTag = match[0];
+    const isClosing = match[1] === '/';
+    const tagName = match[2].toLowerCase();
+    const isSelfClosing = !isClosing && /\/\s*>$/.test(fullTag);
+
+    if (isSelfClosing) {
+      // Ignore empty self-closing markers like `<think/>`.
+    } else if (isClosing) {
+      if (activeTag === tagName) activeTag = null;
+      else if (activeTag) thinkingParts.push(fullTag);
+    } else if (!activeTag) {
       sawThinking = true;
-      inThinking = true;
+      activeTag = tagName;
+    } else {
+      // Nested reasoning tag inside an open block stays inside thinking.
+      thinkingParts.push(fullTag);
     }
     cursor = match.index + match[0].length;
   }
 
   const tail = value.slice(cursor);
-  if (inThinking) thinkingParts.push(tail);
+  if (activeTag) thinkingParts.push(tail);
   else textParts.push(tail);
 
   if (!sawThinking) {
@@ -60,7 +70,7 @@ export function splitThinkTaggedContent(value: string): ChatContentParts {
   return {
     text: textParts.join('').replace(/^\s+/, ''),
     thinking: normalizeThinkingText(thinkingParts.join('')),
-    thinkingDone: !inThinking,
+    thinkingDone: !activeTag,
   };
 }
 

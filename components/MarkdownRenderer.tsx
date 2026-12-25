@@ -138,18 +138,21 @@ const MARKDOWN_COMPONENTS: Components = {
     return <td className="px-8 py-4 ring-1 ring-theme-fg/30">{children}</td>;
   },
   img({ src, alt }) {
-    return <img src={typeof src === 'string' ? src : undefined} alt={alt || ''} className="max-w-full" />;
+    if (typeof src !== 'string' || !src) return null;
+    return <img src={src} alt={alt || ''} className="max-w-full" />;
   },
   strong({ children }) { return <strong className="font-semibold text-theme-fg">{children}</strong>; },
   em({ children }) { return <em className="italic">{children}</em>; },
 };
+
+const REMARK_PLUGINS = [remarkGfm];
 
 // Memoized: during streaming each token re-renders ChatArea — bubbles whose
 // message did not change must not re-parse their Markdown.
 const MarkdownRenderer = React.memo(function MarkdownRenderer({ content }: MarkdownRendererProps) {
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={REMARK_PLUGINS}
       components={MARKDOWN_COMPONENTS}
     >
       {content}

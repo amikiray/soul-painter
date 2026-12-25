@@ -16,19 +16,16 @@ interface ImageGridProps {
   layout: 'strip' | 'sidebar';
 }
 
-// maskHasStrokes is persisted by persistMask; for refs written before that
-// field existed, fall back to a single canvas scan. canvasHasStrokes walks
-// every pixel, so the legacy-ref result is cached per objectUrl.
-const maskScanCache = new Map<string, boolean>();
+// WeakMap keyed on HTMLCanvasElement auto-GCs when mask canvases are discarded.
+const maskScanCache = new WeakMap<HTMLCanvasElement, boolean>();
 
 function imageHasMaskStrokes(img: ImageRef): boolean {
   if (!img.maskCanvas) return false;
   if (img.maskHasStrokes !== undefined) return img.maskHasStrokes;
-  const key = img.objectUrl || '';
-  const cached = maskScanCache.get(key);
+  const cached = maskScanCache.get(img.maskCanvas);
   if (cached !== undefined) return cached;
   const result = canvasHasStrokes(img.maskCanvas);
-  maskScanCache.set(key, result);
+  maskScanCache.set(img.maskCanvas, result);
   return result;
 }
 
@@ -43,14 +40,27 @@ const COMPRESSED_BADGE_MS = 3000;
 // canvas costs ~33MB apiece inside a 64px thumb.
 const MASK_THUMB_MAX_DIM = 256;
 
-function maskThumbRef(img: ImageRef) {
-  return (el: HTMLCanvasElement | null) => {
-    if (!el || !img.maskCanvas) return;
-    const scale = Math.min(1, MASK_THUMB_MAX_DIM / Math.max(img.maskCanvas.width, img.maskCanvas.height));
-    el.width = Math.max(1, Math.round(img.maskCanvas.width * scale));
-    el.height = Math.max(1, Math.round(img.maskCanvas.height * scale));
-    el.getContext('2d')!.drawImage(img.maskCanvas, 0, 0, el.width, el.height);
-  };
+function MaskThumbCanvas({ maskCanvas }: { maskCanvas: HTMLCanvasElement }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !maskCanvas.width || !maskCanvas.height) return;
+    const scale = Math.min(1, MASK_THUMB_MAX_DIM / Math.max(maskCanvas.width, maskCanvas.height));
+    el.width = Math.max(1, Math.round(maskCanvas.width * scale));
+    el.height = Math.max(1, Math.round(maskCanvas.height * scale));
+    const ctx = el.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, el.width, el.height);
+    ctx.drawImage(maskCanvas, 0, 0, el.width, el.height);
+  }, [maskCanvas]);
+
+  return (
+    <canvas
+      ref={ref}
+      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
+    />
+  );
 }
 
 // Thumbnails carry a nested Edit button, so the row itself cannot be a real
@@ -85,6 +95,60 @@ function ThumbnailEditButton({
     >
       {t('editThumb')}
     </button>
+  );
+}
+
+function ImageThumbnail({
+  img,
+  index,
+  isSelected,
+  showCompressedBadge,
+  layout,
+  onToggle,
+  onEdit,
+  t,
+}: {
+  img: ImageRef;
+  index: number;
+  isSelected: boolean;
+  showCompressedBadge: boolean;
+  layout: 'strip' | 'sidebar';
+  onToggle: (index: number) => void;
+  onEdit: (index: number) => void;
+  t: TFunc;
+}) {
+  const hasMask = imageHasMaskStrokes(img);
+  const isSidebar = layout === 'sidebar';
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => onToggle(index)}
+      onKeyDown={thumbKeyDown(() => onToggle(index))}
+      aria-pressed={isSelected}
+      aria-label={t('refImageN', { n: index + 1 })}
+      // Draw keyboard focus on a top-layer ::after pseudo-element so the
+      // full-bleed opaque <img> never covers the inset focus ring.
+      className={[
+        'relative cursor-pointer overflow-hidden bg-theme-bg ring-1',
+        'after:pointer-events-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-theme-fg',
+        isSelected ? 'ring-theme-fg' : 'ring-theme-fg/30',
+        isSidebar ? 'aspect-square w-full' : 'size-64 shrink-0',
+      ].join(' ')}
+    >
+      <img
+        src={img.objectUrl}
+        alt=""
+        className="h-full w-full object-cover"
+        loading="lazy" decoding="async"
+      />
+      {hasMask && img.maskCanvas && <MaskThumbCanvas maskCanvas={img.maskCanvas} />}
+      <span className="absolute left-2 top-2 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-fg ring-1 ring-theme-fg/30">#{index + 1}</span>
+      {isSelected && <span className="absolute right-2 top-2 size-10 bg-theme-fg" />}
+      {showCompressedBadge && <span className="absolute right-2 top-16 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-dim ring-1 ring-theme-fg/30">{t('compressedBadge')}</span>}
+      {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>{t('maskBadge')}</span>}
+      {isSelected && img.naturalWidth > 0 && <ThumbnailEditButton index={index} onEdit={onEdit} t={t} />}
+    </div>
   );
 }
 
@@ -162,6 +226,11 @@ export default function ImageGrid({ layout }: ImageGridProps) {
   if (images.length === 0 && pendingCount === 0) return null;
 
   const selectedCount = selectedIndices.size;
+  const deleteSelected = () => {
+    const indices = [...selectedIndices].sort((a, b) => b - a);
+    indices.forEach((idx) => removeImage(idx));
+  };
+
   if (layout === 'sidebar') {
     return (
       <div className="flex h-full w-256 shrink-0 flex-col border-l border-theme-fg/30 bg-theme-bg font-mono">
@@ -172,7 +241,7 @@ export default function ImageGrid({ layout }: ImageGridProps) {
             {selectedCount > 0 && <span className="ml-4 text-theme-muted">{t('selectedCount', { n: selectedCount })}</span>}
           </span>
           <button
-            onClick={() => { const indices = [...selectedIndices].sort((a, b) => b - a); indices.forEach((idx) => removeImage(idx)); }}
+            onClick={deleteSelected}
             className="hit-y-4 cursor-pointer text-body-10 uppercase text-error disabled:cursor-not-allowed disabled:opacity-40"
             disabled={selectedCount === 0}
           >
@@ -182,40 +251,19 @@ export default function ImageGrid({ layout }: ImageGridProps) {
 
         <div className="scroll-fade-y flex-1 overflow-y-auto p-8">
           <div className="grid grid-cols-2 gap-4">
-            {images.map((img, i) => {
-              const isSelected = selectedIndices.has(i);
-              const hasMask = imageHasMaskStrokes(img);
-              const showCompressedBadge = compressedBadgeUrls.has(img.objectUrl);
-              return (
-                <div
-                  key={img.objectUrl || `image-${i}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => toggleSelect(i)}
-                  onKeyDown={thumbKeyDown(() => toggleSelect(i))}
-                  aria-pressed={isSelected}
-                  aria-label={t('refImageN', { n: i + 1 })}
-                  className={`relative aspect-square w-full cursor-pointer overflow-hidden bg-theme-bg ring-1 ${isSelected ? 'ring-theme-fg' : 'ring-theme-fg/30'}`}
-                >
-                  <img
-                    src={img.objectUrl} alt=""
-                    className="h-full w-full object-cover"
-                    loading="lazy" decoding="async"
-                  />
-                  {hasMask && (
-                    <canvas
-                      ref={maskThumbRef(img)}
-                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
-                    />
-                  )}
-                  <span className="absolute left-2 top-2 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-fg ring-1 ring-theme-fg/30">#{i + 1}</span>
-                  {isSelected && <span className="absolute right-2 top-2 size-10 bg-theme-fg"></span>}
-                  {showCompressedBadge && <span className="absolute right-2 top-16 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-dim ring-1 ring-theme-fg/30">{t('compressedBadge')}</span>}
-                  {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>{t('maskBadge')}</span>}
-                  {isSelected && img.naturalWidth > 0 && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
-                </div>
-              );
-            })}
+            {images.map((img, i) => (
+              <ImageThumbnail
+                key={img.objectUrl || `image-${i}`}
+                img={img}
+                index={i}
+                isSelected={selectedIndices.has(i)}
+                showCompressedBadge={compressedBadgeUrls.has(img.objectUrl)}
+                layout="sidebar"
+                onToggle={toggleSelect}
+                onEdit={openEditor}
+                t={t}
+              />
+            ))}
             {pendingCount > 0 && Array.from({ length: pendingCount }).map((_, i) => (
               <Placeholder key={`ph-${i}`} className="aspect-square" label={t('processing')} />
             ))}
@@ -241,47 +289,25 @@ export default function ImageGrid({ layout }: ImageGridProps) {
           )}
         </span>
         <span className="flex items-center gap-8">
-          <button onClick={() => { const indices = [...selectedIndices].sort((a, b) => b - a); indices.forEach((idx) => removeImage(idx)); }} className="hit-y-4 cursor-pointer text-body-10 uppercase text-error disabled:cursor-not-allowed disabled:opacity-40" disabled={selectedCount === 0}>{t('deleteSelected')}</button>
+          <button onClick={deleteSelected} className="hit-y-4 cursor-pointer text-body-10 uppercase text-error disabled:cursor-not-allowed disabled:opacity-40" disabled={selectedCount === 0}>{t('deleteSelected')}</button>
         </span>
       </div>
 
       {!collapsed && (
         <div className="scroll-fade-x -mx-2 flex items-center gap-6 overflow-x-auto px-2 py-4">
-          {images.map((img, i) => {
-            const isSelected = selectedIndices.has(i);
-            const showCompressedBadge = compressedBadgeUrls.has(img.objectUrl);
-            const hasMask = imageHasMaskStrokes(img);
-            return (
-              <div
-                key={img.objectUrl || `image-${i}`}
-                role="button"
-                tabIndex={0}
-                onClick={() => toggleSelect(i)}
-                onKeyDown={thumbKeyDown(() => toggleSelect(i))}
-                aria-pressed={isSelected}
-                aria-label={t('refImageN', { n: i + 1 })}
-                className="relative shrink-0"
-              >
-                <img
-                  src={img.objectUrl}
-                  alt=""
-                  className={`size-64 cursor-pointer object-cover ring-1 ${isSelected ? 'ring-theme-fg' : 'ring-theme-fg/30'}`}
-                  loading="lazy" decoding="async"
-                />
-                {hasMask && (
-                  <canvas
-                    ref={maskThumbRef(img)}
-                    className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-50"
-                  />
-                )}
-                <span className="absolute left-2 top-2 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-fg ring-1 ring-theme-fg/30">#{i + 1}</span>
-                {isSelected && <span className="absolute right-2 top-2 size-10 bg-theme-fg"></span>}
-                {showCompressedBadge && <span className="absolute right-2 top-16 flex h-12 items-center bg-theme-bg/80 px-2 text-body-10 text-theme-dim ring-1 ring-theme-fg/30">{t('compressedBadge')}</span>}
-                {hasMask && <span className={`absolute left-2 flex items-center bg-theme-fg px-2 py-2 text-body-10 leading-none text-theme-bg ${isSelected ? 'bottom-24' : 'bottom-2'}`}>{t('maskBadge')}</span>}
-                {isSelected && img.naturalWidth > 0 && <ThumbnailEditButton index={i} onEdit={openEditor} t={t} />}
-              </div>
-            );
-          })}
+          {images.map((img, i) => (
+            <ImageThumbnail
+              key={img.objectUrl || `image-${i}`}
+              img={img}
+              index={i}
+              isSelected={selectedIndices.has(i)}
+              showCompressedBadge={compressedBadgeUrls.has(img.objectUrl)}
+              layout="strip"
+              onToggle={toggleSelect}
+              onEdit={openEditor}
+              t={t}
+            />
+          ))}
           {pendingCount > 0 && Array.from({ length: pendingCount }).map((_, i) => (
             <Placeholder key={`mph-${i}`} className="size-64 shrink-0" label={t('processing')} />
           ))}

@@ -57,7 +57,8 @@ export function parseIPv6ToBytes(address: string): Uint8Array | null {
 
   const v4Hextets = tailV4 ? 2 : 0;
   const hextetCount = headParts.length + tailParts.length + v4Hextets;
-  if (hextetCount > 8 || (dcIndex === -1 && hextetCount !== 8)) return null;
+  // RFC 4291: `::` must compress at least one 16-bit group.
+  if (dcIndex === -1 ? hextetCount !== 8 : hextetCount >= 8) return null;
 
   const bytes = new Uint8Array(16);
   let offset = 0;
@@ -127,6 +128,10 @@ function ipv6BytesArePrivate(bytes: Uint8Array): boolean {
 
   if (bytesAllZero(bytes, 0, 16)) return true; // :: (unspecified)
   if (bytesAllZero(bytes, 0, 15) && bytes[15] === 1) return true; // ::1 loopback
+  // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated — non-globally-reachable).
+  if (bytesAllZero(bytes, 0, 8) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+    return true;
+  }
   if ((bytes[0] & 0xfe) === 0xfc) return true; // fc00::/7 unique-local
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10 link-local
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true; // fec0::/10 site-local (deprecated but still routable)
@@ -144,11 +149,15 @@ function ipv6BytesArePrivate(bytes: Uint8Array): boolean {
 
   if (bytes[0] === 0x20 && bytes[1] === 0x01) {
     if (bytes[2] === 0x00 && bytes[3] === 0x00) return true; // 2001::/32 Teredo (v4 is XOR-encoded — block entirely)
+    if (bytes[2] === 0x00 && (bytes[3] & 0xf0) === 0x10) return true; // 2001:10::/28 ORCHID
+    if (bytes[2] === 0x00 && (bytes[3] & 0xf0) === 0x20) return true; // 2001:20::/28 ORCHIDv2
     if (bytes[2] === 0x0d && bytes[3] === 0xb8) return true; // 2001:db8::/32 documentation
     if (bytes[2] === 0x00 && bytes[3] === 0x02 && bytes[4] === 0x00 && bytes[5] === 0x00) {
       return true; // 2001:2::/48 benchmarking
     }
   }
+  if (bytes[0] === 0x3f && bytes[1] === 0xff && (bytes[2] & 0xf0) === 0x00) return true; // 3fff::/20 documentation (RFC 9637)
+  if (bytes[0] === 0x5f && bytes[1] === 0x00) return true; // 5f00::/16 SRv6 (RFC 9602)
 
   if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
     if (bytes[4] === 0x00 && bytes[5] === 0x01) return true; // 64:ff9b:1::/48 local-use NAT64

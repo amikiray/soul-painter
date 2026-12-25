@@ -52,47 +52,41 @@ export default function Toolbar({ onOpenLogin, syncUsername = '', onOpenSettings
   const titleUnlocked = modelGateUnlocked;
   const lockedRepeaterMode = modelGateEnabled && !titleUnlocked;
 
-  const actionClass = 'hit-y-8 flex h-full cursor-pointer items-center gap-4 px-4 font-mono text-body-14 uppercase text-theme-muted hover:text-theme-fg';
+  const actionClass = 'hit-y-8 flex h-full shrink-0 cursor-pointer items-center gap-4 px-4 font-mono text-body-14 uppercase text-theme-muted hover:text-theme-fg';
 
-  // Three-zone grid keeps the model segment dead-center regardless of
-  // wordmark/actions width asymmetry.
   return (
-    <header className="grid h-34 shrink-0 grid-cols-[1fr_auto_1fr] items-stretch gap-8 overflow-hidden border-b border-theme-fg/30 px-8 lg:px-16">
+    <header className="flex h-34 shrink-0 items-stretch justify-between gap-8 overflow-hidden border-b border-theme-fg/30 px-8 lg:px-16">
       {/* wordmark */}
-      <div className="flex items-center gap-8 whitespace-nowrap font-mono">
+      <div className="flex min-w-0 shrink items-center gap-8 whitespace-nowrap font-mono">
         {onOpenChatSidebar && (
           <button
             type="button"
             onClick={onOpenChatSidebar}
-            className="hit-y-8 flex items-center px-4 text-body-14 text-theme-muted hover:text-theme-fg lg:-ml-8"
+            className="hit-y-8 flex shrink-0 items-center px-4 text-body-14 text-theme-muted hover:text-theme-fg lg:-ml-8"
             aria-label={chatSidebarOpen ? t('closeSidebar') : t('openSidebar')}
             aria-expanded={chatSidebarOpen}
           >
             <SidebarIcon open={chatSidebarOpen} />
           </button>
         )}
-        <h1 className="whitespace-nowrap font-semibold">{lockedRepeaterMode ? t('repeaterMode') : t('appTitle')}</h1>
+        <h1 className="truncate whitespace-nowrap font-semibold">{lockedRepeaterMode ? t('repeaterMode') : t('appTitle')}</h1>
         <span className="hidden text-theme-muted lg:block">~/soul-painter</span>
       </div>
 
-      {/* center slot intentionally empty — keeps the wordmark/actions split
-          symmetrical via the three-zone grid */}
-      <div />
-
       {/* actions — -mr-8 mirrors the menu button's -ml-8 so the outermost
           boxes sit the same 8px from each viewport edge */}
-      <div className="flex min-w-0 items-center justify-end lg:-mr-8">
-        <div className="flex h-full min-w-0 items-center">
+      <div className="flex shrink-0 items-center justify-end lg:-mr-8">
+        <div className="flex h-full items-center">
           {onOpenLogin && (
             <button
               type="button"
               onClick={onOpenLogin}
               className={actionClass}
               aria-label={syncUsername ? t('syncAccount', { name: syncUsername }) : t('openSyncLogin')}
-              title={`${syncUsername ? t('syncAccount', { name: syncUsername }) : t('syncLogin')} (press Y)`}
+              title={`${syncUsername ? t('syncAccount', { name: syncUsername }) : t('syncLogin')}${t('pressKeyHint', { key: 'Y' })}`}
             >
               <Kbd letter="Y" />
-              <span className={`max-w-32 truncate ${syncUsername ? 'text-theme-fg' : ''}`}>
+              <span className={`max-w-96 truncate sm:max-w-128 ${syncUsername ? 'text-theme-fg' : ''}`}>
                 {syncUsername || t('sync')}
               </span>
             </button>
@@ -103,7 +97,7 @@ export default function Toolbar({ onOpenLogin, syncUsername = '', onOpenSettings
             onClick={() => cycleTheme()}
             className={actionClass}
             aria-label={t('toggleTheme')}
-            title={`${t('toggleTheme')} (press T)`}
+            title={`${t('toggleTheme')}${t('pressKeyHint', { key: 'T' })}`}
           >
             <Kbd letter="T" />
             <span>{theme}</span>
@@ -114,7 +108,7 @@ export default function Toolbar({ onOpenLogin, syncUsername = '', onOpenSettings
             onClick={onOpenSettings}
             className={actionClass}
             aria-label={t('openSettings')}
-            title={`${t('openSettings')} (press S)`}
+            title={`${t('openSettings')}${t('pressKeyHint', { key: 'S' })}`}
           >
             <Kbd letter="S" />
             <span>{t('settings')}</span>
@@ -125,7 +119,7 @@ export default function Toolbar({ onOpenLogin, syncUsername = '', onOpenSettings
             onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
             className={actionClass}
             aria-label={lang === 'zh' ? t('switchToEnglish') : t('switchToChinese')}
-            title={`${lang === 'zh' ? t('switchToEnglish') : t('switchToChinese')} (press L)`}
+            title={`${lang === 'zh' ? t('switchToEnglish') : t('switchToChinese')}${t('pressKeyHint', { key: 'L' })}`}
           >
             <Kbd letter="L" />
             <span>{lang === 'zh' ? 'EN' : '中'}</span>

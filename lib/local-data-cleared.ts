@@ -36,12 +36,17 @@ export function clearLocalDataClearedMarker() {
   try { localStorage.removeItem(LOCAL_DATA_CLEARED_STORAGE_KEY); } catch { /* ignore */ }
 }
 
-// The storage event only fires in OTHER tabs — it propagates the cleared
-// marker so their in-flight writes stop too.
+// The storage event only fires in OTHER tabs — propagate both setting AND
+// clearing the marker so another tab never stays permanently locked out.
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    if (event.key === LOCAL_DATA_CLEARED_STORAGE_KEY && event.newValue !== null) {
-      cleared = true;
+    if (event.key === LOCAL_DATA_CLEARED_STORAGE_KEY || event.key === null) {
+      if (event.newValue !== null) {
+        cleared = true;
+      } else {
+        cleared = false;
+        try { sessionStorage.removeItem(CLEARED_SESSION_KEY); } catch { /* ignore */ }
+      }
     }
   });
 }

@@ -88,6 +88,25 @@ const zh = {
   useAsRef: '参考',
   maskBadge: '蒙版',
   editingImageAlt: '正在编辑的图片',
+  pressKeyHint: '（按 {key}）',
+  openaiApiKey: 'OpenAI API Key',
+  claudeApiKey: 'Claude API Key',
+  loginHeaderReady: '云同步：就绪',
+  loginStatusLabel: '状态',
+  loginStatusAutoSync: '自动同步已开启',
+  loginStatusSlotFound: '已发现存档槽',
+  loginStatusReady: '就绪',
+  loginStatusFillForm: '请填写完整信息',
+  loginStatusConnecting: '连接中...',
+  loginStatusWarning: '同步有警告',
+  loginStatusComplete: '同步完成',
+  loginStatusQueued: '同步已排队',
+  loginStatusAuthFailed: '认证失败',
+  loginStatusSyncFailed: '同步失败',
+  loginStatusSignedOut: '已退出登录',
+  loginLastSync: '上次同步',
+  loginNoData: '暂无记录',
+  loginUnknown: '未知',
   editResend: '编辑并重发',
   copiedMessage: '已复制消息',
   copyFailed: '复制失败',
@@ -319,6 +338,25 @@ const en: Record<MsgKey, string> = {
   useAsRef: 'Ref',
   maskBadge: 'mask',
   editingImageAlt: 'Image being edited',
+  pressKeyHint: ' (press {key})',
+  openaiApiKey: 'OpenAI API Key',
+  claudeApiKey: 'Claude API Key',
+  loginHeaderReady: 'CHAT SYNC: READY',
+  loginStatusLabel: 'STATUS',
+  loginStatusAutoSync: 'AUTO SYNC ON',
+  loginStatusSlotFound: 'SAVE SLOT FOUND',
+  loginStatusReady: 'READY',
+  loginStatusFillForm: 'FILL FORM',
+  loginStatusConnecting: 'CONNECTING...',
+  loginStatusWarning: 'SYNC WARNING',
+  loginStatusComplete: 'SYNC COMPLETE',
+  loginStatusQueued: 'SYNC QUEUED',
+  loginStatusAuthFailed: 'AUTH FAILED',
+  loginStatusSyncFailed: 'SYNC FAILED',
+  loginStatusSignedOut: 'SIGNED OUT',
+  loginLastSync: 'LAST SYNC',
+  loginNoData: 'NO DATA',
+  loginUnknown: 'UNKNOWN',
   editResend: 'Edit & resend',
   copiedMessage: 'Message copied',
   copyFailed: 'Copy failed',
@@ -476,7 +514,7 @@ export function t(lang: Lang, key: MsgKey, vars?: Record<string, string | number
 // stable, user-facing ones to English at the ingestion boundary; unknown
 // strings (e.g. upstream provider errors) pass through untouched.
 
-const SERVER_MESSAGES: Array<[RegExp, string]> = [
+const SERVER_MESSAGES: Array<[RegExp, string | ((match: string, ...args: string[]) => string)]> = [
   // --- run lifecycle ---
   [/^生成完成 (\d+) 张(?:图片?)?$/, 'Generated $1 image(s)'],
   [/^正在回复\.{0,3}$/, 'Replying...'],
@@ -554,7 +592,6 @@ const SERVER_MESSAGES: Array<[RegExp, string]> = [
   [/^部分参考图加载失败$/, 'Some reference images failed to load.'],
   [/^蒙版必须是 PNG 图片$/, 'The mask must be a PNG image.'],
   [/^蒙版图片过大（上限 4MB）$/, 'Mask image too large (4MB max).'],
-  [/^不支持的图片类型$/, 'Unsupported image type.'],
   [/^参考图会话无效，请重新上传参考图$/, 'Reference session invalid; re-upload the images.'],
   [/^未配置 API Key。.*$/, 'No API key configured. Add one in Settings or set a server default in .env.'],
   [/^Base URL 无效或未配置。.*$/, 'Base URL missing or invalid. Only http/https is allowed.'],
@@ -565,15 +602,16 @@ const SERVER_MESSAGES: Array<[RegExp, string]> = [
   [/^为防止 SSRF，不允许访问内网或保留 IP。$/, 'SSRF protection: private/reserved IPs are not allowed.'],
   [/^无法解析 Base URL 的主机名。$/, 'Cannot resolve the Base URL hostname.'],
   [/^为防止 SSRF，不允许访问解析到内网或保留 IP 的主机。$/, 'SSRF protection: hostnames resolving to private/reserved IPs are not allowed.'],
+  [/^为防止 SSRF，无法解析或不允许访问该 Base URL 主机。$/, 'SSRF protection: Base URL host could not be resolved or is not allowed.'],
 
   // --- server access ---
   [/^服务端默认 API Key 已禁用，请配置 SERVER_ACCESS_TOKEN。$/, 'Server default API key disabled; configure SERVER_ACCESS_TOKEN.'],
   [/^缺少或无效的服务端访问令牌。$/, 'Missing or invalid server access token.'],
 
   // --- stream / upstream ---
-  [/^流式响应返回错误事件.*$/, 'Stream returned an error event'],
+  [/^流式响应返回错误事件(?:[：:]\s*(.+))?$/, (_, detail) => (detail ? `Stream returned an error event: ${detail}` : 'Stream returned an error event')],
   [/^流式响应数据格式错误次数过多$/, 'Stream data malformed too many times'],
-  [/^上游返回错误.*$/, 'Upstream returned an error'],
+  [/^上游返回错误(?:[：:]\s*(.+))?$/, (_, detail) => (detail ? `Upstream returned an error: ${detail}` : 'Upstream returned an error')],
 
   // --- error hints (appended as their own line by buildErrorHint) ---
   [/^参考图总大小过大，请删除不必要的参考图或换用更小的图片后重试$/, 'Reference images too large; remove some or retry with smaller ones.'],
@@ -618,7 +656,11 @@ export function translateServerMessage(lang: Lang, text: string): string {
   if (lang === 'zh' || !text) return text;
   return text.split('\n').map((line) => {
     for (const [pattern, template] of SERVER_MESSAGES) {
-      if (pattern.test(line)) return line.replace(pattern, template);
+      if (pattern.test(line)) {
+        return typeof template === 'function'
+          ? line.replace(pattern, template)
+          : line.replace(pattern, template);
+      }
     }
     return line;
   }).join('\n');
@@ -636,13 +678,23 @@ export function localizeSizeLabel(lang: Lang, label: string): string {
     .replace('横', 'landscape');
 }
 
+// Shared in-memory override for blocked-storage sessions so both I18nContext
+// and non-hook callers (ErrorBoundary, useRunPrompt) observe the same language.
+let memoryLangOverride: Lang | null = null;
+
+export function setMemoryLang(next: Lang | null) {
+  memoryLangOverride = next;
+}
+
 // For class components and other non-hook contexts — reads the stored choice.
 export function currentLang(): Lang {
   try {
-    if (typeof localStorage === 'undefined') return 'en';
-    const stored = localStorage.getItem(LANG_STORAGE_KEY);
-    return stored === 'en' || stored === 'zh' ? stored : 'en';
+    if (typeof localStorage !== 'undefined') {
+      const stored = localStorage.getItem(LANG_STORAGE_KEY);
+      if (stored === 'en' || stored === 'zh') return stored;
+    }
   } catch {
-    return 'en';
+    // storage blocked
   }
+  return memoryLangOverride ?? 'en';
 }

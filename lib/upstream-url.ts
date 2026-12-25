@@ -16,6 +16,7 @@ export function normalizeUpstreamBaseUrl(value: string) {
 
 export function buildUpstreamUrl(baseUrl: string, path: string) {
   const cleanBase = normalizeUpstreamBaseUrl(baseUrl);
+  if (!cleanBase) throw new Error('Base URL 无效或未配置。仅允许 http/https 协议。');
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   return `${cleanBase}${cleanPath}`;
 }

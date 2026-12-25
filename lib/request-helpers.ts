@@ -12,39 +12,6 @@ export function setRequestParam(target: RequestBody, key: string, value: unknown
   target[key] = value;
 }
 
-export function deleteRequestParam(target: RequestBody, key: string) {
-  if (target instanceof FormData) {
-    target.delete(key);
-    return;
-  }
-  delete target[key];
-}
-
-export function throwIfAborted(signal: AbortSignal) {
-  if (signal.aborted) throw new Error(USER_ABORT_SENTINEL);
-}
-
-export function abortableDelay(ms: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error(USER_ABORT_SENTINEL));
-      return;
-    }
-
-    const timeoutId = setTimeout(() => {
-      signal.removeEventListener('abort', handleAbort);
-      resolve();
-    }, ms);
-
-    const handleAbort = () => {
-      clearTimeout(timeoutId);
-      reject(new Error(USER_ABORT_SENTINEL));
-    };
-
-    signal.addEventListener('abort', handleAbort, { once: true });
-  });
-}
-
 export const REQUEST_MAX_ATTEMPTS = 3;
 export const REQUEST_RETRY_DELAYS_MS = [4000, 8000] as const;
 
@@ -84,7 +51,7 @@ export function errorStatus(error: unknown) {
 
 export function isRetryableRequestError(error: unknown) {
   const message = errorMessage(error);
-  if (message === USER_ABORT_SENTINEL) return true;
+  if (message === USER_ABORT_SENTINEL) return false;
   if (/no available channel for model/i.test(message)) return false;
 
   const status = errorStatus(error);

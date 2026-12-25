@@ -1,24 +1,21 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { isTruthyEnv } from '@/lib/env';
 import { ipIsPrivate } from '@/lib/ip-private';
 import { normalizeUpstreamBaseUrl } from '@/lib/upstream-url';
 import type { ResolvedAddress } from '@/lib/pinned-fetch';
 
-function isTruthy(value: string | undefined) {
-  return ['1', 'true', 'yes', 'on'].includes((value || '').trim().toLowerCase());
+function normalizedHostname(hostname: string) {
+  return hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase().replace(/\.$/, '');
 }
 
 function configuredHostAllowlist() {
   return new Set(
     (process.env.UPSTREAM_HOST_ALLOWLIST || '')
       .split(',')
-      .map((value) => value.trim().toLowerCase())
+      .map((value) => normalizedHostname(value.trim()))
       .filter(Boolean),
   );
-}
-
-function normalizedHostname(hostname: string) {
-  return hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase().replace(/\.$/, '');
 }
 
 export function addressIsPrivate(address: string) {
@@ -50,7 +47,7 @@ export async function resolveUpstreamBaseUrl(
   const url = new URL(baseUrl);
   const hostname = normalizedHostname(url.hostname);
   const allowlist = configuredHostAllowlist();
-  if (isTruthy(process.env.ALLOW_PRIVATE_UPSTREAMS) || allowlist.has(hostname)) {
+  if (isTruthyEnv(process.env.ALLOW_PRIVATE_UPSTREAMS) || allowlist.has(hostname)) {
     return { baseUrl, addresses: [] };
   }
   if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
@@ -66,10 +63,12 @@ export async function resolveUpstreamBaseUrl(
   try {
     addresses = await lookup(hostname, { all: true, verbatim: true });
   } catch {
-    throw new Error('无法解析 Base URL 的主机名。');
+    // Collapse DNS NXDOMAIN and private-IP resolution into a single error so
+    // callers cannot enumerate internal DNS names.
+    throw new Error('为防止 SSRF，无法解析或不允许访问该 Base URL 主机。');
   }
   if (addresses.length === 0 || addresses.some(({ address }) => addressIsPrivate(address))) {
-    throw new Error('为防止 SSRF，不允许访问解析到内网或保留 IP 的主机。');
+    throw new Error('为防止 SSRF，无法解析或不允许访问该 Base URL 主机。');
   }
   return { baseUrl, addresses };
 }

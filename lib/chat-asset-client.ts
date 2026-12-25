@@ -1,7 +1,8 @@
 import { ImageHit } from '@/types';
 
 const SAFE_REMOTE_IMAGE_URL = /^https?:\/\//i;
-const SAFE_LOCAL_CHAT_ASSET_URL = /^\/api\/chat-assets\/[a-f0-9]{64}\.(png|jpe?g|webp|gif)$/i;
+// Canonical local asset IDs are lowercase hex + lowercase ext (matches server ASSET_ID_PATTERN).
+const SAFE_LOCAL_CHAT_ASSET_URL = /^\/api\/chat-assets\/[a-f0-9]{64}\.(png|jpe?g|webp|gif)$/;
 const SAFE_IMAGE_DATA_URL = /^data:image\/(png|jpe?g|webp|gif);base64,/i;
 const ASSET_RESOLVE_CACHE_MAX = 500;
 // Failed uploads stay cached briefly so a dead endpoint is not re-POSTed on
@@ -71,12 +72,15 @@ async function postChatAsset(body: { image?: string; url?: string }, signal?: Ab
 }
 
 function hashString(value: string) {
-  let hash = 2166136261;
+  let h1 = 2166136261;
+  let h2 = 0x811c9dc5 ^ value.length;
   for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+    const code = value.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619);
+    h2 = Math.imul(h2 ^ code, 2246822519);
   }
-  return (hash >>> 0).toString(36);
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
 }
 
 function cacheResolve(key: string, resolve: () => Promise<string | null>): Promise<string | null> {

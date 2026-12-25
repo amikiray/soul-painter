@@ -61,12 +61,14 @@ export default function ConnectionSettings() {
   const claudeKeySourceLabel = t(({
     user: 'srcUser',
     server: 'srcServer',
+    inherit: 'srcInherit',
     none: 'srcNone',
   } as const)[claudeKeySource]);
 
   const claudeKeySourceColor = {
     user: 'text-theme-dim',
     server: 'text-theme-fg',
+    inherit: 'text-theme-dim',
     none: 'text-error',
   }[claudeKeySource];
 
@@ -109,12 +111,13 @@ export default function ConnectionSettings() {
                     </div>
 
                     <div>
-                      <label className={`${labelClass} flex items-center gap-2`}>
+                      <label className={`${labelClass} flex items-center gap-2`} htmlFor="cfg-apikey">
                         API Key
                         <span className={`${keySourceColor} font-mono text-body-10`}>● {keySourceLabel}</span>
                       </label>
                       <div className="flex min-w-0 gap-4">
                         <input
+                          id="cfg-apikey"
                           type={showKey ? 'text' : 'password'}
                           aria-label={t('imageApiKey')}
                           value={config.apiKey}
@@ -149,14 +152,15 @@ export default function ConnectionSettings() {
                     </div>
 
                     <div>
-                      <label className={`${labelClass} flex items-center gap-2`}>
+                      <label className={`${labelClass} flex items-center gap-2`} htmlFor="cfg-chat-apikey">
                         API Key
                         <span className={`${chatKeySourceColor} font-mono text-body-10`}>● {chatKeySourceLabel}</span>
                       </label>
                       <div className="flex min-w-0 gap-4">
                         <input
+                          id="cfg-chat-apikey"
                           type={showChatKey ? 'text' : 'password'}
-                          aria-label="OpenAI API Key"
+                          aria-label={t('openaiApiKey')}
                           value={config.chatApiKey}
                           onChange={(e) => updateConfig('chatApiKey', e.target.value)}
                           placeholder={t('emptyUseDefault')}
@@ -189,14 +193,15 @@ export default function ConnectionSettings() {
                     </div>
 
                     <div>
-                      <label className={`${labelClass} flex items-center gap-2`}>
+                      <label className={`${labelClass} flex items-center gap-2`} htmlFor="cfg-claude-apikey">
                         API Key
                         <span className={`${claudeKeySourceColor} font-mono text-body-10`}>● {claudeKeySourceLabel}</span>
                       </label>
                       <div className="flex min-w-0 gap-4">
                         <input
+                          id="cfg-claude-apikey"
                           type={showClaudeKey ? 'text' : 'password'}
-                          aria-label="Claude API Key"
+                          aria-label={t('claudeApiKey')}
                           value={config.claudeApiKey}
                           onChange={(e) => updateConfig('claudeApiKey', e.target.value)}
                           placeholder={t('emptyUseDefault')}

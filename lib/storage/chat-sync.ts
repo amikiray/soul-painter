@@ -1,4 +1,4 @@
-import { useCallback, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import type { ChatMessage, ChatReferenceImage, ChatSession, ChatSyncTombstone, ChatTurnSnapshot } from '@/contexts/ChatContext';
 import type { ImageHit } from '@/types';
 import { CHAT_MESSAGES_MAX, CHAT_SESSIONS_MAX } from '@/lib/constants';
@@ -10,7 +10,10 @@ import {
 } from '@/lib/storage/chat-normalize';
 import { prepareSessionsForStorage, type ChatSyncAuth } from '@/lib/storage/chat-store';
 import { buildIncrementalSyncPayload, syncEntityStamp } from '@/lib/storage/chat-sync-delta';
-import { clearLocalDataClearedMarker } from '@/lib/local-data-cleared';
+import { clearLocalDataClearedMarker, isLocalDataCleared } from '@/lib/local-data-cleared';
+import { resetChatAssetResolveCache } from '@/lib/chat-asset-client';
+
+const CHAT_SYNC_CLOCK_SKEW_MS = 60_000;
 
 export interface ChatSyncResponse {
   ok?: boolean;
@@ -18,13 +21,17 @@ export interface ChatSyncResponse {
   activeSessionId?: string;
   tombstones?: unknown;
   updatedAt?: number;
+  serverNow?: number;
   username?: string;
   assetMigrationWarning?: string;
+  truncated?: boolean;
+  quotaExceeded?: boolean;
   error?: string;
 }
 
 export interface ChatSyncSnapshot {
   sessions: ChatSession[];
+  memorySessions: ChatSession[];
   activeSessionId: string;
   tombstones: ChatSyncTombstone[];
 }
@@ -34,6 +41,8 @@ export interface ChatSyncResult {
   applied: boolean;
   username?: string;
   assetMigrationWarning?: string;
+  truncated?: boolean;
+  quotaExceeded?: boolean;
 }
 
 interface UseChatSyncParams {
@@ -41,7 +50,6 @@ interface UseChatSyncParams {
   activeSessionId: string;
   syncTombstones: ChatSyncTombstone[];
   localMutationRevisionRef: MutableRefObject<number>;
-  applyingSyncRef: MutableRefObject<boolean>;
   setSessions: (sessions: ChatSession[]) => void;
   setSyncTombstones: (value: ChatSyncTombstone[] | ((prev: ChatSyncTombstone[]) => ChatSyncTombstone[])) => void;
   setActiveSessionId: (id: string) => void;
@@ -70,22 +78,22 @@ export function mergeSyncTombstoneLists(
   local: ChatSyncTombstone[],
   incoming: ChatSyncTombstone[],
   incomingSessions?: ChatSession[],
+  serverNow?: number,
 ): ChatSyncTombstone[] {
   const incomingByKey = new Map(incoming.map((t) => [tombstoneKey(t), t]));
-  const now = Date.now();
-  // Local tombstones the server did not echo must survive, otherwise a pending
-  // delete is silently undone. An echoed tombstone is acknowledged and loses
-  // syncDirty — unless its local deletedAt is strictly newer, in which case the
-  // server still needs to learn the newer stamp on the next sync. A stamp in
-  // the future relative to now is client clock skew, though: keeping it dirty
-  // would re-push it forever, so it is acknowledged too.
+  // When serverNow is available, bound skew against the server's clock so a
+  // fast-clock client whose tombstone was clamped to serverNow+60s does not
+  // stay syncDirty forever.
+  const maxValidStamp = typeof serverNow === 'number' && Number.isFinite(serverNow)
+    ? serverNow + CHAT_SYNC_CLOCK_SKEW_MS
+    : Date.now();
   const retained = local
     .filter((t) => !incomingSessions || !tombstoneResurrectedBy(t, incomingSessions))
     .filter((t) => t.syncDirty === true || !incomingByKey.has(tombstoneKey(t)))
     .map((t) => {
       const echoed = incomingByKey.get(tombstoneKey(t));
       if (!echoed || t.syncDirty !== true) return t;
-      return { ...t, syncDirty: t.deletedAt > echoed.deletedAt && t.deletedAt <= now };
+      return { ...t, syncDirty: t.deletedAt > echoed.deletedAt && t.deletedAt <= maxValidStamp };
     });
   const merged = normalizeSyncTombstones([...retained, ...incoming]);
   // Message tombstones under a session tombstone are subsumed — the session
@@ -95,12 +103,6 @@ export function mergeSyncTombstoneLists(
     merged.filter((t) => t.type === 'session').map((t) => t.id),
   );
   return merged.filter((t) => t.type !== 'message' || !t.sessionId || !deletedSessionIds.has(t.sessionId));
-}
-
-// The newest edit stamp a message carries; updatedAt/editedAt are absent on
-// older stored messages, so fall back to createdAt.
-function syncedMessageStamp(message: ChatMessage) {
-  return Math.max(message.updatedAt ?? 0, message.editedAt ?? 0, message.createdAt ?? 0);
 }
 
 // A synced image has no stable id — pair it with the local copy by value:
@@ -190,12 +192,13 @@ function mergeSyncedRequest(synced: ChatTurnSnapshot | undefined, local: ChatTur
 }
 
 // Per-message merge: an echoed message with a stamp at least as new as the
-// local copy means the server holds that version — the local mutation is
-// acknowledged, so syncDirty clears. (The echoed syncDirty flag itself is
-// client-controlled metadata the server stores verbatim; it is not proof of
-// a pending change and is never trusted.) A strictly-older echo keeps the
-// local copy dirty so it is re-uploaded next round.
-function mergeSyncedMessages(local: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+// local copy (or clamped from a fast local clock) acknowledges the local
+// mutation and clears syncDirty.
+function mergeSyncedMessages(
+  local: ChatMessage[],
+  incoming: ChatMessage[],
+  maxValidStamp?: number,
+): ChatMessage[] {
   const byId = new Map<string, ChatMessage>(local.map((message) => [message.id, message]));
   for (const synced of incoming) {
     const existing = byId.get(synced.id);
@@ -203,7 +206,10 @@ function mergeSyncedMessages(local: ChatMessage[], incoming: ChatMessage[]): Cha
       byId.set(synced.id, synced.syncDirty ? { ...synced, syncDirty: false } : synced);
       continue;
     }
-    if (syncedMessageStamp(synced) < syncedMessageStamp(existing)) continue;
+    const existingStamp = syncEntityStamp(existing);
+    const syncedStamp = syncEntityStamp(synced);
+    const clampedByServer = maxValidStamp !== undefined && existingStamp > maxValidStamp;
+    if (syncedStamp < existingStamp && !clampedByServer) continue;
     byId.set(synced.id, {
       ...synced,
       code: synced.code || existing.code,
@@ -222,15 +228,17 @@ export function mergeSyncedSessionList(
   local: ChatSession[],
   incoming: ChatSession[],
   tombstones: ChatSyncTombstone[],
+  serverNow?: number,
 ): ChatSession[] {
   const incomingById = new Map<string, ChatSession>(incoming.map((s) => [s.id, s]));
+  const maxValidStamp = typeof serverNow === 'number' && Number.isFinite(serverNow)
+    ? serverNow + CHAT_SYNC_CLOCK_SKEW_MS
+    : undefined;
 
   const sessionDeletes = new Set<string>();
   const messageDeletes = new Set<string>();
   for (const t of tombstones) {
     if (t.type === 'session') {
-      // A synced session newer than the tombstone was resurrected
-      // server-side — the delete no longer applies.
       const resurrected = incomingById.get(t.id);
       if (resurrected && syncEntityStamp(resurrected) > t.deletedAt) continue;
       sessionDeletes.add(t.id);
@@ -255,14 +263,21 @@ export function mergeSyncedSessionList(
       });
       continue;
     }
-    const base = syncEntityStamp(synced) > syncEntityStamp(existing) ? synced : existing;
+    const syncedStamp = syncEntityStamp(synced);
+    const existingStamp = syncEntityStamp(existing);
+    const clampedByServer = maxValidStamp !== undefined && existingStamp > maxValidStamp;
+    const base = (syncedStamp > existingStamp || clampedByServer) ? synced : existing;
+    // Manual title always beats non-manual title across devices even when a
+    // newer message bumped the non-manual session's updatedAt.
+    const preferSyncedTitle = synced.titleSource === 'manual' && existing.titleSource !== 'manual';
+    const preferExistingTitle = existing.titleSource === 'manual' && synced.titleSource !== 'manual';
     byId.set(synced.id, {
       ...base,
-      updatedAt: Math.max(synced.updatedAt, existing.updatedAt),
-      // An echo at least as new as the local copy acknowledges the local
-      // mutation; a strictly-older echo keeps the session dirty for re-upload.
-      syncDirty: syncEntityStamp(synced) < syncEntityStamp(existing) && existing.syncDirty === true,
-      messages: mergeSyncedMessages(existing.messages, synced.messages),
+      ...(preferSyncedTitle ? { title: synced.title, titleSource: 'manual' as const } : {}),
+      ...(preferExistingTitle ? { title: existing.title, titleSource: 'manual' as const } : {}),
+      updatedAt: clampedByServer ? synced.updatedAt : Math.max(synced.updatedAt, existing.updatedAt),
+      syncDirty: !clampedByServer && syncedStamp < existingStamp && existing.syncDirty === true,
+      messages: mergeSyncedMessages(existing.messages, synced.messages, maxValidStamp),
     });
   }
 
@@ -297,105 +312,192 @@ export function useChatSync({
   activeSessionId,
   syncTombstones,
   localMutationRevisionRef,
-  applyingSyncRef,
   setSessions,
   setSyncTombstones,
   setActiveSessionId,
   setStatusText,
   setStatusType,
 }: UseChatSyncParams) {
+  // Always read latest state from refs across async sync boundaries so an
+  // in-flight fetch never merges against stale closures.
+  const sessionsRef = useRef(sessions);
+  const activeSessionIdRef = useRef(activeSessionId);
+  const syncTombstonesRef = useRef(syncTombstones);
+  const inFlightSyncRef = useRef<Promise<ChatSyncResult> | null>(null);
+  const lastSyncedUsernameRef = useRef('');
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+    activeSessionIdRef.current = activeSessionId;
+    syncTombstonesRef.current = syncTombstones;
+  }, [sessions, activeSessionId, syncTombstones]);
+
   const getSyncSnapshot = useCallback(async (): Promise<ChatSyncSnapshot> => {
-    const recentSessions = sessions.slice(0, CHAT_SESSIONS_MAX);
-    const skipOnlyPlaceholder = recentSessions.length === 1
-      && isPlaceholderSession(recentSessions[0])
-      && syncTombstones.length === 0;
-    const sessionsForSync = skipOnlyPlaceholder ? [] : recentSessions;
-    const { storedSessions } = await prepareSessionsForStorage(sessionsForSync);
+    const currentSessions = sessionsRef.current.slice(0, CHAT_SESSIONS_MAX);
+    // Always exclude blank scratch placeholder sessions from cloud sync so
+    // clicking "New Chat" doesn't pollute SQLite across devices.
+    const sessionsForSync = currentSessions.filter((session) => !isPlaceholderSession(session));
+    const { storedSessions, memorySessions } = await prepareSessionsForStorage(sessionsForSync);
+    const activeId = activeSessionIdRef.current;
+    const activeIsSynced = sessionsForSync.some((session) => session.id === activeId);
     return {
       sessions: storedSessions,
-      activeSessionId: skipOnlyPlaceholder ? '' : activeSessionId,
-      tombstones: syncTombstones,
+      memorySessions,
+      activeSessionId: activeIsSynced ? activeId : '',
+      tombstones: syncTombstonesRef.current,
     };
-  }, [sessions, activeSessionId, syncTombstones]);
+  }, []);
 
   const applySyncedSessions = useCallback((
     value: unknown,
     nextActiveSessionId?: string,
     tombstones?: unknown,
-    applyOptions?: { silent?: boolean },
+    applyOptions?: { silent?: boolean; serverNow?: number; preparedMemorySessions?: ChatSession[] },
   ) => {
-    applyingSyncRef.current = true;
-    const incomingSessions = normalizeStoredSessions(value);
+    // Do not cap before merge/tombstone/sort — mergeSyncedSessionList enforces
+    // CHAT_SESSIONS_MAX after reconciling all incoming sessions.
+    const incomingSessions = normalizeStoredSessions(value, Infinity);
     const incomingTombstones = normalizeSyncTombstones(tombstones);
 
-    // Session filtering must use the merged tombstone list — a locally
-    // retained (not yet echoed) delete still applies to the UI.
-    const mergedTombstones = mergeSyncTombstoneLists(syncTombstones, incomingTombstones, incomingSessions);
+    // Merge preparedMemorySessions per message ID (images/request only) so
+    // uploaded dataUrls pair by url identity without dropping trailing live
+    // pending bot bubbles that prepareSessionsForStorage omitted.
+    const preparedBySessionId = new Map(
+      (applyOptions?.preparedMemorySessions ?? []).map((session) => [
+        session.id,
+        new Map(session.messages.map((message) => [message.id, message])),
+      ]),
+    );
+    const currentSessions = sessionsRef.current.map((session) => {
+      const preparedMessages = preparedBySessionId.get(session.id);
+      if (!preparedMessages) return session;
+      return {
+        ...session,
+        messages: session.messages.map((message) => {
+          const prepared = preparedMessages.get(message.id);
+          return prepared
+            ? { ...message, images: prepared.images, request: prepared.request }
+            : message;
+        }),
+      };
+    });
+
+    const mergedTombstones = mergeSyncTombstoneLists(
+      syncTombstonesRef.current,
+      incomingTombstones,
+      incomingSessions,
+      applyOptions?.serverNow,
+    );
     setSyncTombstones(mergedTombstones);
 
-    const nextSessions = mergeSyncedSessionList(sessions, incomingSessions, mergedTombstones);
+    const nextSessions = mergeSyncedSessionList(
+      currentSessions,
+      incomingSessions,
+      mergedTombstones,
+      applyOptions?.serverNow,
+    );
     setSessions(nextSessions);
-
-    setActiveSessionId(resolveSyncedActiveSessionId(nextSessions, nextActiveSessionId, activeSessionId));
+    setActiveSessionId(resolveSyncedActiveSessionId(nextSessions, nextActiveSessionId, activeSessionIdRef.current));
 
     if (!applyOptions?.silent) {
       setStatusText('聊天记录已同步');
       setStatusType('ok');
     }
-    window.setTimeout(() => {
-      applyingSyncRef.current = false;
-    }, 0);
-  }, [sessions, activeSessionId, syncTombstones, setSessions, setSyncTombstones, setActiveSessionId, setStatusText, setStatusType, applyingSyncRef]);
+  }, [setSessions, setSyncTombstones, setActiveSessionId, setStatusText, setStatusType]);
 
   const syncChatHistory = useCallback(async (
     auth: ChatSyncAuth,
     syncOptions?: { silent?: boolean }
   ): Promise<ChatSyncResult> => {
-    const username = auth.username.trim();
-    const secret = auth.secret;
-    const clientKnownUpdatedAt = auth.clientKnownUpdatedAt || 0;
-    
-    if (!username || secret.length < 4) throw new Error('请输入玩家名和至少 4 位同步密钥');
-    const requestRevision = localMutationRevisionRef.current;
-    const snapshot = await getSyncSnapshot();
-    
-    const incremental = buildIncrementalSyncPayload(
-      snapshot.sessions,
-      snapshot.tombstones,
-      clientKnownUpdatedAt,
-    );
+    const run = async (): Promise<ChatSyncResult> => {
+      const username = auth.username.trim();
+      const secret = auth.secret;
+      const clientKnownUpdatedAt = auth.clientKnownUpdatedAt || 0;
 
-    const response = await fetch('/api/chat-sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username,
-        secret,
+      if (!username || secret.length < 4) throw new Error('请输入玩家名和至少 4 位同步密钥');
+      const requestRevision = localMutationRevisionRef.current;
+      const snapshot = await getSyncSnapshot();
+
+      const incremental = buildIncrementalSyncPayload(
+        snapshot.sessions,
+        snapshot.tombstones,
         clientKnownUpdatedAt,
-        sessions: incremental.sessions,
-        activeSessionId: snapshot.activeSessionId,
-        tombstones: incremental.tombstones,
-      }),
-    });
-    const data = await response.json().catch(() => ({} as ChatSyncResponse)) as ChatSyncResponse;
-    if (!response.ok || !data.ok) {
-      const error = new Error(data.error || 'SYNC FAILED') as Error & { status?: number };
-      error.status = response.status;
-      throw error;
-    }
-    // A successful sync is an explicit (re-)authentication — it lifts the
-    // local-data-cleared marker so storage writes resume.
-    clearLocalDataClearedMarker();
-    if (localMutationRevisionRef.current !== requestRevision) {
-      return { updatedAt: clientKnownUpdatedAt, applied: false, username: data.username || username };
-    }
-    applySyncedSessions(data.sessions, data.activeSessionId, data.tombstones, syncOptions);
-    return {
-      updatedAt: data.updatedAt ?? Date.now(),
-      applied: true,
-      username: data.username || username,
-      assetMigrationWarning: data.assetMigrationWarning,
+      );
+
+      const response = await fetch('/api/chat-sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username,
+          secret,
+          clientKnownUpdatedAt,
+          sessions: incremental.sessions,
+          activeSessionId: snapshot.activeSessionId,
+          tombstones: incremental.tombstones,
+        }),
+      });
+      const data = await response.json().catch(() => ({} as ChatSyncResponse)) as ChatSyncResponse;
+      if (!response.ok || !data.ok) {
+        const error = new Error(data.error || 'SYNC FAILED') as Error & { status?: number };
+        error.status = response.status;
+        throw error;
+      }
+
+      // A background silent auto-sync completing after clearAll() must NEVER
+      // lift the cleared marker or resurrect wiped sessions.
+      if (syncOptions?.silent && isLocalDataCleared()) {
+        return { updatedAt: clientKnownUpdatedAt, applied: false, username: data.username || username };
+      }
+      if (!syncOptions?.silent) {
+        clearLocalDataClearedMarker();
+      }
+
+      const resolvedUsername = (data.username || username).toLowerCase();
+      if (
+        (lastSyncedUsernameRef.current && lastSyncedUsernameRef.current !== resolvedUsername)
+        || clientKnownUpdatedAt === 0
+        || data.assetMigrationWarning
+      ) {
+        // Account switch, fresh login cookie rotation, or partial migration:
+        // flush cached /api/chat-assets/<id> resolves so they re-verify under
+        // the current session cookie instead of returning stale 404s.
+        resetChatAssetResolveCache();
+      }
+      lastSyncedUsernameRef.current = resolvedUsername;
+
+      if (localMutationRevisionRef.current !== requestRevision) {
+        return {
+          updatedAt: clientKnownUpdatedAt,
+          applied: false,
+          username: data.username || username,
+          truncated: data.truncated,
+          quotaExceeded: data.quotaExceeded,
+        };
+      }
+      applySyncedSessions(data.sessions, data.activeSessionId, data.tombstones, {
+        ...syncOptions,
+        serverNow: data.serverNow,
+        preparedMemorySessions: snapshot.memorySessions,
+      });
+      return {
+        updatedAt: data.updatedAt ?? Date.now(),
+        applied: true,
+        username: data.username || username,
+        assetMigrationWarning: data.assetMigrationWarning,
+        truncated: data.truncated,
+        quotaExceeded: data.quotaExceeded,
+      };
     };
+
+    // Single-flight overlapping syncs (e.g. manual login racing auto-sync).
+    const previous = inFlightSyncRef.current;
+    const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(run);
+    inFlightSyncRef.current = current;
+    try {
+      return await current;
+    } finally {
+      if (inFlightSyncRef.current === current) inFlightSyncRef.current = null;
+    }
   }, [getSyncSnapshot, applySyncedSessions, localMutationRevisionRef]);
 
   return {

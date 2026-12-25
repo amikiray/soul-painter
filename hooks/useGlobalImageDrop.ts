@@ -35,8 +35,11 @@ export function useGlobalImageDrop(enabled: boolean) {
       if (modalLayerCount() > 0) return;
       const items = e.clipboardData?.items;
       if (!items) return;
-      const hasText = Array.from(items).some((item) => item.kind === 'string');
-      if (hasText && isEditableTarget(e.target)) return;
+      // Browser "Copy Image" puts both text/html and image/png on the clipboard;
+      // only yield to an editable field when real text/plain content is present.
+      const hasPlainText = Array.from(items).some((item) => item.kind === 'string' && item.type === 'text/plain')
+        && Boolean(e.clipboardData?.getData('text/plain'));
+      if (hasPlainText && isEditableTarget(e.target)) return;
       const picked: File[] = [];
       for (let i = 0; i < items.length; i++) {
         if (items[i].type?.startsWith('image/')) {

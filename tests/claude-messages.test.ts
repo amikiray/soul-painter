@@ -54,4 +54,20 @@ describe('toClaudeMessagesBody', () => {
     expect(out.max_tokens).toBe(4096);
     expect(out.stream).toBe(true);
   });
+
+  it('strips leading assistant turns, accepts array system, and raises max_tokens above thinking budget', () => {
+    const out = toClaudeMessagesBody({
+      model: 'claude-x',
+      system: [{ type: 'text', text: 'top sys' }],
+      thinking: { type: 'enabled', budget_tokens: 8000 },
+      messages: [
+        { role: 'user', content: '   ' },
+        { role: 'assistant', content: 'orphan' },
+        { role: 'user', content: 'real question' },
+      ],
+    });
+    expect(out.system).toBe('top sys');
+    expect(out.messages).toEqual([{ role: 'user', content: 'real question' }]);
+    expect(Number(out.max_tokens)).toBeGreaterThan(8000);
+  });
 });

@@ -1,4 +1,11 @@
-const buckets = new Map<string, number[]>();
+import { isTruthyEnv } from '@/lib/env';
+
+interface BucketEntry {
+  stamps: number[];
+  expiresAt: number;
+}
+
+const buckets = new Map<string, BucketEntry>();
 const MAX_TRACKED_KEYS = 10_000;
 
 function pruneStamps(stamps: number[], cutoff: number) {
@@ -7,13 +14,20 @@ function pruneStamps(stamps: number[], cutoff: number) {
   return index === 0 ? stamps : stamps.slice(index);
 }
 
-function sweepExpired(cutoff: number) {
+function setLruEntry(key: string, entry: BucketEntry) {
+  // Delete before set so active/rate-limited keys move to the most-recent end
+  // of Map iteration order and are never evicted ahead of idle keys.
+  buckets.delete(key);
+  buckets.set(key, entry);
+}
+
+function sweepExpired(now: number) {
   if (buckets.size <= MAX_TRACKED_KEYS) return;
-  for (const [key, stamps] of buckets) {
-    if (stamps.length === 0 || stamps[stamps.length - 1] <= cutoff) buckets.delete(key);
+  for (const [key, entry] of buckets) {
+    if (entry.stamps.length === 0 || entry.expiresAt <= now) buckets.delete(key);
   }
-  // Still over the cap: evict oldest keys (Map iterates in insertion order) so
-  // an attacker cannot fill the table and disable limiting for everyone.
+  // Still over the cap: evict least-recently-touched keys so an attacker
+  // cannot fill the table and reset active rate limits.
   for (const key of buckets.keys()) {
     if (buckets.size <= MAX_TRACKED_KEYS) break;
     buckets.delete(key);
@@ -24,15 +38,17 @@ function sweepExpired(cutoff: number) {
 export function checkRateLimit(key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
   const cutoff = now - windowMs;
-  const stamps = pruneStamps(buckets.get(key) ?? [], cutoff);
+  const existing = buckets.get(key);
+  const stamps = pruneStamps(existing?.stamps ?? [], cutoff);
   if (stamps.length >= limit) {
-    buckets.set(key, stamps);
-    sweepExpired(cutoff);
+    const expiresAt = stamps.length > 0 ? stamps[stamps.length - 1] + windowMs : now + windowMs;
+    setLruEntry(key, { stamps, expiresAt });
+    sweepExpired(now);
     return false;
   }
   stamps.push(now);
-  buckets.set(key, stamps);
-  sweepExpired(cutoff);
+  setLruEntry(key, { stamps, expiresAt: now + windowMs });
+  sweepExpired(now);
   return true;
 }
 
@@ -43,10 +59,18 @@ export function isRateLimited(key: string, limit: number, windowMs: number): boo
   const cutoff = now - windowMs;
   const existing = buckets.get(key);
   if (!existing) return false;
-  const stamps = pruneStamps(existing, cutoff);
-  if (stamps.length === 0) buckets.delete(key);
-  else buckets.set(key, stamps);
+  const stamps = pruneStamps(existing.stamps, cutoff);
+  if (stamps.length === 0) {
+    buckets.delete(key);
+    return false;
+  }
+  const expiresAt = stamps[stamps.length - 1] + windowMs;
+  setLruEntry(key, { stamps, expiresAt });
   return stamps.length >= limit;
+}
+
+export function isTrustedProxy(): boolean {
+  return isTruthyEnv(process.env.TRUST_PROXY);
 }
 
 export function clientIp(request: { headers: Headers }): string {
@@ -56,8 +80,7 @@ export function clientIp(request: { headers: Headers }): string {
   // rate limit. Next.js route handlers never expose the socket IP, so the
   // unproxied fallback is a shared 'direct' bucket: still protective of the
   // server, just not per-client.
-  const trustedProxy = /^(1|true|yes)$/i.test(process.env.TRUST_PROXY || '');
-  if (!trustedProxy) return 'direct';
+  if (!isTrustedProxy()) return 'direct';
   // nginx sets X-Forwarded-For via proxy_add_x_forwarded_for, which APPENDS
   // the real client IP at the right end; every earlier entry is
   // client-supplied and spoofable, so only the rightmost entry is trusted.

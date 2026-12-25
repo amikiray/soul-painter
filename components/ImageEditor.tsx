@@ -101,37 +101,52 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
     if (!image) return;
     const img = imgRef.current;
     if (!img) return;
+    let rafId = 0;
 
     const handleLoad = () => {
-      requestAnimationFrame(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
         setupCanvas();
       });
     };
 
     if (img.complete) {
       handleLoad();
-    } else {
-      img.addEventListener('load', handleLoad);
-      return () => img.removeEventListener('load', handleLoad);
+      return () => { if (rafId) cancelAnimationFrame(rafId); };
     }
+    img.addEventListener('load', handleLoad);
+    return () => {
+      img.removeEventListener('load', handleLoad);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [image, setupCanvas]);
 
   // Keep the overlay canvas aligned with the image across resizes/zoom.
   useEffect(() => {
     const img = imgRef.current;
     if (!img || typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
     const observer = new ResizeObserver(() => {
-      requestAnimationFrame(() => setupCanvas());
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        setupCanvas();
+      });
     });
     observer.observe(img);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [image, setupCanvas]);
 
   const getPos = useCallback((e: MouseEvent | TouchEvent) => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
+    if (!canvas) return null;
     const p = 'touches' in e ? e.touches[0] : e;
+    if (!p) return null;
+    const rect = canvas.getBoundingClientRect();
     return { x: p.clientX - rect.left, y: p.clientY - rect.top };
   }, []);
 
@@ -169,9 +184,10 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
 
     const startDraw = (e: MouseEvent | TouchEvent) => {
       if (e instanceof MouseEvent && e.button !== 0) return;
+      const pos = getPos(e);
+      if (!pos) return;
       e.preventDefault();
       isDrawing.current = true;
-      const pos = getPos(e);
       lastPoint.current = pos;
       drawStroke(pos.x, pos.y);
     };
@@ -185,11 +201,13 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
         endDraw();
         return;
       }
-      e.preventDefault();
       const pos = getPos(e);
-      const last = lastPoint.current!;
+      if (!pos) return;
+      e.preventDefault();
+      const last = lastPoint.current ?? pos;
+      // lineCap='round' already rounds stroke joints; calling drawStroke here
+      // too would double-compound semi-transparent alpha at every sample point.
       drawLine(last.x, last.y, pos.x, pos.y);
-      drawStroke(pos.x, pos.y);
       lastPoint.current = pos;
     };
 
@@ -237,7 +255,9 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
 
   const handleDone = () => {
     const canvas = canvasRef.current;
-    if (canvas) {
+    // Guard on initializedRef so clicking Save before img.load + rAF completes
+    // never overwrites an existing mask with the blank default 300x150 canvas.
+    if (canvas && initializedRef.current) {
       persistMask(canvas);
     }
     closeEditor();
@@ -261,7 +281,7 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
       onClose={handleCancel}
       ariaLabel={t('editImageN', { n: editingIndex + 1 })}
       backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-8"
-      panelClassName="relative w-full max-w-lg bg-theme-bg font-mono text-body-14 text-theme-fg ring-1 ring-theme-fg/30"
+      panelClassName="relative flex max-h-full w-full max-w-lg flex-col bg-theme-bg font-mono text-body-14 text-theme-fg ring-1 ring-theme-fg/30"
       panelStyle={dragStyle}
       closeOnBackdropClick={false}
     >
@@ -282,7 +302,7 @@ export default function ImageEditor({ onClose }: ImageEditorProps) {
           </button>
         </div>
 
-        <div className="p-8">
+        <div className="min-h-0 flex-1 overflow-y-auto p-8">
           <div className="flex justify-center bg-theme-bg p-4">
             <div className="relative inline-block">
               <img

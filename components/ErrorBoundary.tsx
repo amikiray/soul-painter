@@ -33,16 +33,22 @@ export class ErrorBoundary extends React.Component<Props, State> {
     console.error('[ErrorBoundary]', error, errorInfo);
   }
 
+  private get usesGlobalRebootKey() {
+    return !this.props.compact && !this.props.fallback;
+  }
+
   componentDidMount() {
-    // A child can throw during the boundary's first render — wire the
-    // keydown reboot even when there was no false→true transition.
-    if (this.state.hasError) window.addEventListener('keydown', this.reboot);
+    // Only the fullscreen BIOS boundary listens globally — compact panel
+    // boundaries must not crash-loop on every keystroke in ChatInput.
+    if (this.state.hasError && this.usesGlobalRebootKey) {
+      window.addEventListener('keydown', this.reboot);
+    }
   }
 
   componentDidUpdate(_prevProps: Props, prevState: State) {
-    if (this.state.hasError && !prevState.hasError) {
+    if (this.state.hasError && !prevState.hasError && this.usesGlobalRebootKey) {
       window.addEventListener('keydown', this.reboot);
-    } else if (!this.state.hasError && prevState.hasError) {
+    } else if ((!this.state.hasError || !this.usesGlobalRebootKey) && prevState.hasError) {
       window.removeEventListener('keydown', this.reboot);
     }
   }
@@ -52,9 +58,11 @@ export class ErrorBoundary extends React.Component<Props, State> {
   }
 
   reboot = (event?: KeyboardEvent) => {
-    // Modifier-only presses (Shift, Cmd…) are not "a key" — ignoring them
-    // keeps the error text selectable/copyable before the reboot.
-    if (event && ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) return;
+    // Modifier-only presses and modifier combos (Cmd+C / Ctrl+C to copy the
+    // error message) must not immediately reboot the BIOS screen.
+    if (event && (event.ctrlKey || event.metaKey || event.altKey || ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key))) {
+      return;
+    }
     this.setState({ hasError: false, error: null });
   };
 
