@@ -3,6 +3,8 @@ import { NextRequest } from 'next/server';
 import {
   classifyModelGatePresses,
   createModelGateUnlockToken,
+  getModelGateFailLimit,
+  getModelGateFailWindowMs,
   getModelGateLongPressMs,
   getModelGatePattern,
   getModelGateUnlockMaxAgeSec,
@@ -14,6 +16,7 @@ import {
 } from '@/lib/model-gate';
 import { GET as modelGateGet, POST as modelGatePost } from '@/app/api/model-gate/route';
 import { POST as chatAssetsPost } from '@/app/api/chat-assets/route';
+import { POST as runsPost } from '@/app/api/runs/route';
 
 let ipCounter = 10;
 function uniqueIp() {
@@ -76,6 +79,18 @@ describe('model-gate gesture & token helpers', () => {
     expect(getModelGateUnlockMaxAgeSec()).toBe(5 * 24 * 60 * 60);
     vi.stubEnv('MODEL_GATE_UNLOCK_MAX_AGE_DAYS', '99');
     expect(getModelGateUnlockMaxAgeSec()).toBe(30 * 24 * 60 * 60);
+
+    vi.stubEnv('MODEL_GATE_FAIL_LIMIT', '0');
+    expect(getModelGateFailLimit()).toBe(1);
+    vi.stubEnv('MODEL_GATE_FAIL_LIMIT', '4');
+    expect(getModelGateFailLimit()).toBe(4);
+    vi.stubEnv('MODEL_GATE_FAIL_LIMIT', '99');
+    expect(getModelGateFailLimit()).toBe(20);
+
+    vi.stubEnv('MODEL_GATE_FAIL_WINDOW_MIN', '1');
+    expect(getModelGateFailWindowMs()).toBe(5 * 60 * 1000);
+    vi.stubEnv('MODEL_GATE_FAIL_WINDOW_MIN', '45');
+    expect(getModelGateFailWindowMs()).toBe(45 * 60 * 1000);
   });
 
   it('classifies press durations and rejects malformed inputs', () => {
@@ -163,14 +178,14 @@ describe('/api/model-gate route security', () => {
     expect(await getRes.json()).toEqual({ enabled: true, unlocked: true, message: '' });
   });
 
-  it('silently locks out an IP after 5 failed guesses even when the 6th guess is correct', async () => {
+  it('silently locks out an IP after 3 failed guesses even when the 4th guess is correct', async () => {
     vi.stubEnv('TRUST_PROXY', '1');
     vi.stubEnv('MODEL_GATE_ENABLED', 'true');
     vi.stubEnv('MODEL_GATE_SECRET', 'route-test-secret');
     vi.stubEnv('MODEL_GATE_PATTERN', 'S,S,L,S');
 
     const ip = uniqueIp();
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       const miss = await modelGatePost(makeModelGateRequest('POST', {
         ip,
         body: { action: 'verify', presses: [80, 80, 80, 80] },
@@ -180,7 +195,7 @@ describe('/api/model-gate route security', () => {
       expect(miss.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)).toBeUndefined();
     }
 
-    // 6th attempt uses the true secret pattern — must stay silently rejected.
+    // 4th attempt uses the true secret pattern — must stay silently rejected.
     const lockedAttempt = await modelGatePost(makeModelGateRequest('POST', {
       ip,
       body: { action: 'verify', presses: [80, 80, 600, 80] },
@@ -241,5 +256,56 @@ describe('/api/chat-assets model-gate protection', () => {
     const clearRes = await chatAssetsPost(clearReq);
     expect(clearRes.status).toBe(200);
     expect(await clearRes.json()).toEqual({ ok: true });
+
+    // Oversized locked upload must be rejected immediately with 418 under the
+    // tiny control-action body cap (not buffered up to 11MB).
+    const hugeReq = new NextRequest('https://example.com/api/chat-assets', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': ip,
+      },
+      body: JSON.stringify({ image: `data:image/png;base64,${'A'.repeat(10_000)}` }),
+    });
+    const hugeRes = await chatAssetsPost(hugeReq);
+    expect(hugeRes.status).toBe(418);
+    expect(await hugeRes.json()).toMatchObject({ code: 'model_gate_locked' });
+  });
+});
+
+describe('/api/runs model-gate pre-body cap', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('caps locked bodies and blocks non-query payloads with 418 while allowing status queries', async () => {
+    vi.stubEnv('TRUST_PROXY', '1');
+    vi.stubEnv('MODEL_GATE_ENABLED', 'true');
+    vi.stubEnv('MODEL_GATE_SECRET', 'runs-gate-test-secret');
+
+    const ip = uniqueIp();
+    const oversizedReq = new NextRequest('https://example.com/api/runs', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': ip,
+      },
+      body: JSON.stringify({ pad: 'x'.repeat(70_000) }),
+    });
+    const oversizedRes = await runsPost(oversizedReq);
+    expect(oversizedRes.status).toBe(418);
+    expect(await oversizedRes.json()).toMatchObject({ error: { code: 'model_gate_locked' } });
+
+    const queryReq = new NextRequest('https://example.com/api/runs', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': ip,
+      },
+      body: JSON.stringify({ action: 'query', items: [] }),
+    });
+    const queryRes = await runsPost(queryReq);
+    expect(queryRes.status).toBe(200);
+    expect(await queryRes.json()).toEqual({ ok: true, runs: [] });
   });
 });

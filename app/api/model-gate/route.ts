@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   createModelGateUnlockToken,
+  getModelGateFailLimit,
+  getModelGateFailWindowMs,
   getModelGateUnlockMaxAgeSec,
   getRandomModelGateMessage,
   MODEL_GATE_ENABLED_COOKIE,
@@ -23,10 +25,6 @@ export const dynamic = 'force-dynamic';
 const MODEL_GATE_GET_RATE_LIMIT = 60;
 const MODEL_GATE_POST_RATE_LIMIT = 30;
 const MODEL_GATE_RATE_WINDOW_MS = 60_000;
-
-// Silent anti-brute-force lockout for failed gesture verifications.
-const MODEL_GATE_FAIL_LIMIT = 5;
-const MODEL_GATE_FAIL_WINDOW_MS = 30 * 60 * 1000;
 
 function cookieOptions(request: NextRequest, maxAge = getModelGateUnlockMaxAgeSec()) {
   return {
@@ -123,9 +121,11 @@ export async function POST(request: NextRequest) {
     }
 
     const failKey = `model-gate-fail:${ip}`;
+    const failLimit = getModelGateFailLimit();
+    const failWindowMs = getModelGateFailWindowMs();
     // Silent lockout: once an IP exceeds the failed-attempt budget, do not
     // verify further guesses and return the exact same shape as a miss.
-    if (isRateLimited(failKey, MODEL_GATE_FAIL_LIMIT, MODEL_GATE_FAIL_WINDOW_MS)) {
+    if (isRateLimited(failKey, failLimit, failWindowMs)) {
       const response = NextResponse.json({ enabled: true, unlocked: false });
       expireLegacyCookies(response, request);
       return response;
@@ -143,7 +143,7 @@ export async function POST(request: NextRequest) {
       return response;
     }
 
-    checkRateLimit(failKey, MODEL_GATE_FAIL_LIMIT, MODEL_GATE_FAIL_WINDOW_MS);
+    checkRateLimit(failKey, failLimit, failWindowMs);
     const response = NextResponse.json({ enabled: true, unlocked: false });
     expireLegacyCookies(response, request);
     return response;

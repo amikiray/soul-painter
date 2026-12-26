@@ -33,9 +33,19 @@ const CHAT_ASSET_SESSION_MINT_WINDOW_MS = 60 * 60 * 1000;
 // Session deletes per IP per minute.
 const CHAT_ASSET_DELETE_LIMIT = 30;
 const CHAT_ASSET_DELETE_WINDOW_MS = 60_000;
+// Locked callers may only send tiny control actions (clear-session) so they
+// cannot force Node to buffer multi-megabyte uploads before receiving 418.
+const LOCKED_CONTROL_MAX_BODY_BYTES = 4096;
 
 function tooLargeResponse() {
   return NextResponse.json({ error: 'Image request is too large' }, { status: 413 });
+}
+
+function modelGateLockedResponse() {
+  return NextResponse.json(
+    { error: getRandomModelGateMessage(), code: 'model_gate_locked' },
+    { status: 418 },
+  );
 }
 
 export async function POST(request: NextRequest) {
@@ -45,8 +55,34 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const limited = await readLimitedText(request, CHAT_ASSET_MAX_BODY_BYTES);
-    if ('tooLarge' in limited) return tooLargeResponse();
+    const presentedCookie = request.cookies.get(CHAT_ASSET_SESSION_COOKIE)?.value || '';
+    let preResolvedUserSession: Awaited<ReturnType<typeof getChatAssetSession>> | null = null;
+    let lockedAnonymous = false;
+    if (isModelGateEnabled()) {
+      const modelGateUnlocked = await verifyModelGateUnlockToken(
+        request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value,
+      );
+      if (!modelGateUnlocked) {
+        // Authenticated cloud-sync (`usr_*`) sessions stay allowed; only verify
+        // when the presented cookie actually carries the `usr_` prefix so
+        // unauthenticated callers never mint an anonymous session here.
+        if (presentedCookie.startsWith('usr_')) {
+          const candidate = await getChatAssetSession(request);
+          if (candidate.id.startsWith('usr_')) {
+            preResolvedUserSession = candidate;
+          }
+        }
+        lockedAnonymous = !preResolvedUserSession;
+      }
+    }
+
+    const limited = await readLimitedText(
+      request,
+      lockedAnonymous ? LOCKED_CONTROL_MAX_BODY_BYTES : CHAT_ASSET_MAX_BODY_BYTES,
+    );
+    if ('tooLarge' in limited) {
+      return lockedAnonymous ? modelGateLockedResponse() : tooLargeResponse();
+    }
     let body: Record<string, unknown> = {};
     try {
       const parsed = limited.text ? JSON.parse(limited.text) : {};
@@ -63,28 +99,17 @@ export async function POST(request: NextRequest) {
       return response;
     }
 
+    if (lockedAnonymous) {
+      return modelGateLockedResponse();
+    }
+
     const image = typeof body.image === 'string' ? body.image : '';
     const url = typeof body.url === 'string' ? body.url : '';
-    const session = await getChatAssetSession(request);
-    // When the model gate is enabled, block unauthenticated anonymous disk
-    // writes / remote fetches while still allowing unlocked clients and
-    // authenticated cloud-sync (`usr_*`) sessions.
-    if (isModelGateEnabled() && !session.id.startsWith('usr_')) {
-      const modelGateUnlocked = await verifyModelGateUnlockToken(
-        request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value,
-      );
-      if (!modelGateUnlocked) {
-        return NextResponse.json(
-          { error: getRandomModelGateMessage(), code: 'model_gate_locked' },
-          { status: 418 },
-        );
-      }
-    }
+    const session = preResolvedUserSession ?? await getChatAssetSession(request);
     // When the presented cookie is absent or fails validation, a fresh
     // anonymous session was just minted — cap mints per IP so dropping the
     // cookie cannot rotate into unbounded fresh session dirs. Existing
     // (valid) sessions are unaffected: their cookie echoes back unchanged.
-    const presentedCookie = request.cookies.get(CHAT_ASSET_SESSION_COOKIE)?.value || '';
     if (presentedCookie !== session.cookieValue
       && !checkRateLimit(`asset-session:${ip}`, CHAT_ASSET_SESSION_MINT_LIMIT, CHAT_ASSET_SESSION_MINT_WINDOW_MS)) {
       return NextResponse.json({ error: 'Too many sessions' }, { status: 429 });

@@ -15,6 +15,12 @@ const MAX_SINGLE_PRESS_MS = 10_000;
 const DEFAULT_UNLOCK_MAX_AGE_DAYS = 7;
 const MIN_UNLOCK_MAX_AGE_DAYS = 1;
 const MAX_UNLOCK_MAX_AGE_DAYS = 30;
+const DEFAULT_FAIL_LIMIT = 3;
+const MIN_FAIL_LIMIT = 1;
+const MAX_FAIL_LIMIT = 20;
+const DEFAULT_FAIL_WINDOW_MIN = 60;
+const MIN_FAIL_WINDOW_MIN = 5;
+const MAX_FAIL_WINDOW_MIN = 1440;
 export const MODEL_GATE_UNLOCK_MAX_AGE_SEC = DEFAULT_UNLOCK_MAX_AGE_DAYS * 24 * 60 * 60;
 
 export const MODEL_GATE_MESSAGES = [
@@ -53,6 +59,25 @@ export function getModelGateLongPressMs(): number {
     MIN_LONG_PRESS_MS,
     MAX_LONG_PRESS_MS,
   );
+}
+
+export function getModelGateFailLimit(): number {
+  return clampEnvInt(
+    process.env.MODEL_GATE_FAIL_LIMIT,
+    DEFAULT_FAIL_LIMIT,
+    MIN_FAIL_LIMIT,
+    MAX_FAIL_LIMIT,
+  );
+}
+
+export function getModelGateFailWindowMs(): number {
+  const minutes = clampEnvInt(
+    process.env.MODEL_GATE_FAIL_WINDOW_MIN,
+    DEFAULT_FAIL_WINDOW_MIN,
+    MIN_FAIL_WINDOW_MIN,
+    MAX_FAIL_WINDOW_MIN,
+  );
+  return minutes * 60 * 1000;
 }
 
 /** Parse MODEL_GATE_PATTERN (e.g. "S,S,L,S" or "SSLS") into canonical uppercase steps. */

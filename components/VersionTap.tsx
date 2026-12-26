@@ -11,6 +11,7 @@ import { useI18n } from '@/contexts/I18nContext';
 const IDLE_SUBMIT_MS = 900;
 const MIN_GESTURE_PRESSES = 2;
 const MAX_GESTURE_PRESSES = 16;
+const MAX_SINGLE_PRESS_MS = 10_000;
 
 export default function VersionTap() {
   const { modelGateEnabled, modelGateUnlocked, setModelGateUnlocked } = useConfig();
@@ -44,8 +45,13 @@ export default function VersionTap() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const onWindowBlur = () => {
+      activePointerRef.current = null;
+    };
+    window.addEventListener('blur', onWindowBlur);
     return () => {
       mountedRef.current = false;
+      window.removeEventListener('blur', onWindowBlur);
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -113,10 +119,15 @@ export default function VersionTap() {
   const handlePointerDown = (event: React.PointerEvent<HTMLSpanElement>) => {
     if (!lockedRef.current) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    if (activePointerRef.current !== null) return;
+    const now = performance.now();
+    // Ignore concurrent pointers, but recover automatically if an earlier
+    // press lost its pointerup (e.g. unsupported pointer capture).
+    if (activePointerRef.current !== null && now - activePointerRef.current.downAt <= MAX_SINGLE_PRESS_MS) {
+      return;
+    }
 
     clearIdleTimer();
-    activePointerRef.current = { id: event.pointerId, downAt: performance.now() };
+    activePointerRef.current = { id: event.pointerId, downAt: now };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {

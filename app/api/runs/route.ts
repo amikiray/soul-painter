@@ -24,6 +24,9 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const RUN_CREATE_MAX_BODY_BYTES = 32 * 1024 * 1024;
+// Locked callers may only poll status of already-created runs (`action: 'query'`),
+// so cap body buffering well below the 32MB run-creation budget.
+const RUN_LOCKED_QUERY_MAX_BODY_BYTES = 64 * 1024;
 const RUN_CREATE_RATE_LIMIT = 60;
 const RUN_QUERY_RATE_LIMIT = 240;
 const RUN_INGRESS_RATE_LIMIT = RUN_CREATE_RATE_LIMIT + RUN_QUERY_RATE_LIMIT;
@@ -175,15 +178,11 @@ function pickRuntimeCredentials(config: ServerRunCreatePayload['config']) {
   };
 }
 
-async function validateModelGate(request: NextRequest) {
-  const modelGateUnlocked = await verifyModelGateUnlockToken(request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value);
-  if (isModelGateEnabled() && !modelGateUnlocked) {
-    return NextResponse.json(
-      { error: { code: 'model_gate_locked', message: getRandomModelGateMessage() } },
-      { status: 418 },
-    );
-  }
-  return null;
+function modelGateLockedResponse() {
+  return NextResponse.json(
+    { error: { code: 'model_gate_locked', message: getRandomModelGateMessage() } },
+    { status: 418 },
+  );
 }
 
 export async function POST(request: NextRequest) {
@@ -195,12 +194,20 @@ export async function POST(request: NextRequest) {
   }
   checkRateLimit(`runs-ingress:${ip}`, RUN_INGRESS_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
 
-  const limited = await readLimitedText(request, RUN_CREATE_MAX_BODY_BYTES);
+  const modelGateLocked = isModelGateEnabled()
+    && !(await verifyModelGateUnlockToken(request.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)?.value));
+
+  const limited = await readLimitedText(
+    request,
+    modelGateLocked ? RUN_LOCKED_QUERY_MAX_BODY_BYTES : RUN_CREATE_MAX_BODY_BYTES,
+  );
   if ('tooLarge' in limited) {
     // Malformed/oversized bodies still consume create budget — otherwise a
     // flood of unparseable garbage bypasses the limiter entirely.
     checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
-    return NextResponse.json({ error: '任务数据过大' }, { status: 413 });
+    return modelGateLocked
+      ? modelGateLockedResponse()
+      : NextResponse.json({ error: '任务数据过大' }, { status: 413 });
   }
   const rawBody = limited.text;
 
@@ -209,7 +216,9 @@ export async function POST(request: NextRequest) {
     body = JSON.parse(rawBody || '{}');
   } catch {
     checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS);
-    return NextResponse.json({ error: '任务数据格式错误' }, { status: 400 });
+    return modelGateLocked
+      ? modelGateLockedResponse()
+      : NextResponse.json({ error: '任务数据格式错误' }, { status: 400 });
   }
 
   if (!isRunPayload(body)) {
@@ -237,18 +246,19 @@ export async function POST(request: NextRequest) {
 
     // Malformed create payloads still consume the create budget — otherwise
     // a flood of invalid bodies gets fully parsed and rejected for free.
-    if (!checkRateLimit(`runs:${clientIp(request)}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
+    if (!checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
       return NextResponse.json({ error: '任务创建过于频繁，请稍后再试' }, { status: 429 });
     }
-    return NextResponse.json({ error: '任务参数不完整' }, { status: 400 });
+    return modelGateLocked
+      ? modelGateLockedResponse()
+      : NextResponse.json({ error: '任务参数不完整' }, { status: 400 });
   }
 
-  if (!checkRateLimit(`runs:${clientIp(request)}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
+  if (!checkRateLimit(`runs:${ip}`, RUN_CREATE_RATE_LIMIT, RUN_CREATE_RATE_WINDOW_MS)) {
     return NextResponse.json({ error: '任务创建过于频繁，请稍后再试' }, { status: 429 });
   }
 
-  const gateResponse = await validateModelGate(request);
-  if (gateResponse) return gateResponse;
+  if (modelGateLocked) return modelGateLockedResponse();
 
   const serverAccessToken = request.headers.get('x-server-access-token') || body.config.serverAccessToken;
 
