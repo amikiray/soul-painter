@@ -67,7 +67,7 @@ describe('model-gate gesture & token helpers', () => {
 
   it('clamps env threshold and unlock max-age safely', () => {
     vi.stubEnv('MODEL_GATE_LONG_PRESS_MS', '50');
-    expect(getModelGateLongPressMs()).toBe(200);
+    expect(getModelGateLongPressMs()).toBe(180);
     vi.stubEnv('MODEL_GATE_LONG_PRESS_MS', '600');
     expect(getModelGateLongPressMs()).toBe(600);
     vi.stubEnv('MODEL_GATE_LONG_PRESS_MS', '99999');
@@ -178,14 +178,14 @@ describe('/api/model-gate route security', () => {
     expect(await getRes.json()).toEqual({ enabled: true, unlocked: true, message: '' });
   });
 
-  it('silently locks out an IP after 3 failed guesses even when the 4th guess is correct', async () => {
+  it('silently locks out an IP after 5 failed guesses even when the 6th guess is correct', async () => {
     vi.stubEnv('TRUST_PROXY', '1');
     vi.stubEnv('MODEL_GATE_ENABLED', 'true');
     vi.stubEnv('MODEL_GATE_SECRET', 'route-test-secret');
     vi.stubEnv('MODEL_GATE_PATTERN', 'S,S,L,S');
 
     const ip = uniqueIp();
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       const miss = await modelGatePost(makeModelGateRequest('POST', {
         ip,
         body: { action: 'verify', presses: [80, 80, 80, 80] },
@@ -195,7 +195,7 @@ describe('/api/model-gate route security', () => {
       expect(miss.cookies.get(MODEL_GATE_UNLOCKED_COOKIE)).toBeUndefined();
     }
 
-    // 4th attempt uses the true secret pattern — must stay silently rejected.
+    // 6th attempt uses the true secret pattern — must stay silently rejected.
     const lockedAttempt = await modelGatePost(makeModelGateRequest('POST', {
       ip,
       body: { action: 'verify', presses: [80, 80, 600, 80] },

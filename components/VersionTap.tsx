@@ -8,7 +8,7 @@ import { useI18n } from '@/contexts/I18nContext';
 // Keep expected step count, rhythm, and long-press threshold strictly on the
 // server — this component only captures raw press durations and submits them
 // silently after a brief idle pause.
-const IDLE_SUBMIT_MS = 900;
+const IDLE_SUBMIT_MS = 650;
 const MIN_GESTURE_PRESSES = 2;
 const MAX_GESTURE_PRESSES = 16;
 const MAX_SINGLE_PRESS_MS = 10_000;
@@ -23,11 +23,19 @@ export default function VersionTap() {
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
   const lockedRef = useRef(modelGateEnabled && !modelGateUnlocked);
+  const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
 
   const clearIdleTimer = () => {
     if (idleTimerRef.current !== null) {
       window.clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
+    }
+  };
+
+  const detachWindowListeners = () => {
+    if (cleanupWindowListenersRef.current) {
+      cleanupWindowListenersRef.current();
+      cleanupWindowListenersRef.current = null;
     }
   };
 
@@ -38,6 +46,10 @@ export default function VersionTap() {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
       }
+      if (cleanupWindowListenersRef.current) {
+        cleanupWindowListenersRef.current();
+        cleanupWindowListenersRef.current = null;
+      }
       activePointerRef.current = null;
       pressesRef.current = [];
     }
@@ -46,7 +58,19 @@ export default function VersionTap() {
   useEffect(() => {
     mountedRef.current = true;
     const onWindowBlur = () => {
-      activePointerRef.current = null;
+      if (activePointerRef.current !== null) {
+        activePointerRef.current = null;
+        if (cleanupWindowListenersRef.current) {
+          cleanupWindowListenersRef.current();
+          cleanupWindowListenersRef.current = null;
+        }
+        // Discard interrupted gesture instead of submitting a truncated prefix.
+        pressesRef.current = [];
+        if (idleTimerRef.current !== null) {
+          window.clearTimeout(idleTimerRef.current);
+          idleTimerRef.current = null;
+        }
+      }
     };
     window.addEventListener('blur', onWindowBlur);
     return () => {
@@ -55,6 +79,10 @@ export default function VersionTap() {
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
+      }
+      if (cleanupWindowListenersRef.current) {
+        cleanupWindowListenersRef.current();
+        cleanupWindowListenersRef.current = null;
       }
       activePointerRef.current = null;
       pressesRef.current = [];
@@ -116,36 +144,11 @@ export default function VersionTap() {
     }, IDLE_SUBMIT_MS);
   };
 
-  const handlePointerDown = (event: React.PointerEvent<HTMLSpanElement>) => {
-    if (!lockedRef.current) return;
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
-    const now = performance.now();
-    // Ignore concurrent pointers, but recover automatically if an earlier
-    // press lost its pointerup (e.g. unsupported pointer capture).
-    if (activePointerRef.current !== null && now - activePointerRef.current.downAt <= MAX_SINGLE_PRESS_MS) {
-      return;
-    }
-
-    clearIdleTimer();
-    activePointerRef.current = { id: event.pointerId, downAt: now };
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Pointer capture is best-effort (unsupported in some synthetic events).
-    }
-  };
-
-  const handlePointerUp = (event: React.PointerEvent<HTMLSpanElement>) => {
+  const finishPress = (pointerId: number) => {
     const active = activePointerRef.current;
-    if (!active || active.id !== event.pointerId) return;
+    if (!active || active.id !== pointerId) return;
     activePointerRef.current = null;
-    try {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-    } catch {
-      // ignore
-    }
+    detachWindowListeners();
     if (!lockedRef.current) {
       pressesRef.current = [];
       return;
@@ -161,19 +164,59 @@ export default function VersionTap() {
     }
   };
 
-  const handlePointerAbort = (event: React.PointerEvent<HTMLSpanElement>) => {
+  const abortPress = (pointerId: number) => {
     const active = activePointerRef.current;
-    if (!active || active.id !== event.pointerId) return;
+    if (!active || active.id !== pointerId) return;
     activePointerRef.current = null;
-    if (pressesRef.current.length >= MIN_GESTURE_PRESSES) {
-      scheduleSubmit();
-    } else {
-      pressesRef.current = [];
-      clearIdleTimer();
+    detachWindowListeners();
+    // Never auto-submit a truncated gesture on cancel: it would only burn a
+    // failed-attempt slot.
+    pressesRef.current = [];
+    clearIdleTimer();
+  };
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLSpanElement>) => {
+    if (!lockedRef.current) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const now = performance.now();
+    // Ignore concurrent pointers, but recover automatically if an earlier
+    // press somehow lost its pointerup.
+    if (activePointerRef.current !== null && now - activePointerRef.current.downAt <= MAX_SINGLE_PRESS_MS) {
+      return;
     }
+
+    // Prevent double/triple-click text selection and native drag-start on
+    // desktop mice, which would otherwise cancel long presses.
+    event.preventDefault();
+    clearIdleTimer();
+    detachWindowListeners();
+
+    const pointerId = event.pointerId;
+    activePointerRef.current = { id: pointerId, downAt: now };
+
+    const onWindowPointerUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      finishPress(pointerId);
+    };
+    const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      abortPress(pointerId);
+    };
+    window.addEventListener('pointerup', onWindowPointerUp, true);
+    window.addEventListener('pointercancel', onWindowPointerCancel, true);
+    cleanupWindowListenersRef.current = () => {
+      window.removeEventListener('pointerup', onWindowPointerUp, true);
+      window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+    };
   };
 
   const handleContextMenu = (event: React.MouseEvent<HTMLSpanElement>) => {
+    if (lockedRef.current) {
+      event.preventDefault();
+    }
+  };
+
+  const handleDragStart = (event: React.DragEvent<HTMLSpanElement>) => {
     if (lockedRef.current) {
       event.preventDefault();
     }
@@ -186,10 +229,9 @@ export default function VersionTap() {
   return (
     <span
       onPointerDown={handlePointerDown}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerAbort}
-      onLostPointerCapture={handlePointerAbort}
       onContextMenu={handleContextMenu}
+      onDragStart={handleDragStart}
+      draggable={false}
       style={{ WebkitTouchCallout: 'none' }}
       className="hit-x-8 hit-y-4 shrink-0 text-theme-dim select-none touch-none"
     >
